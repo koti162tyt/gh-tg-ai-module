@@ -51,17 +51,23 @@ _LEVELS = {"debug": 0, "info": 1, "warn": 2}
 _ALIASES = {"warning": "warn"}
 
 
-def log(message: str, level: str = "info") -> None:
+def log(message: str, level: str = "info", always: bool = False) -> None:
     """Единая точка логирования: stdout + flush, иначе панель не увидит сразу.
 
     Уровень передаётся явно, потому что реальный порог известен только после
     чтения настроек: до этого пишем всё, кроме debug.
+
+    always=True печатает строку независимо от уровня. Это нужно версии:
+    при LOG_LEVEL=warn строка «старт модуля vX.Y.Z» отфильтровывалась, и в
+    панели, где видно только лог, версию было не узнать — то есть смысл
+    строки пропадал ровно в том режиме, ради которого её добавляли.
     """
-    raw = os.getenv("LOG_LEVEL", "info").strip().lower()
-    raw = _ALIASES.get(raw, raw)
-    threshold = _LEVELS.get(raw, 1)
-    if _LEVELS.get(level, 1) < threshold:
-        return
+    if not always:
+        raw = os.getenv("LOG_LEVEL", "info").strip().lower()
+        raw = _ALIASES.get(raw, raw)
+        threshold = _LEVELS.get(raw, 1)
+        if _LEVELS.get(level, 1) < threshold:
+            return
     print(f"[gh-tg-ai] {message}", flush=True)
 
 
@@ -106,16 +112,23 @@ def run(args: list[str]) -> int:
 
     # Импорт внутри функции: без заданных переменных падение должно показывать
     # понятное сообщение из core.config, а не traceback импорта.
+    from core import __version__
     from core.config import ConfigError, Settings
     from core.github import GitHubError
 
     try:
         settings = Settings.from_env(Path(MODULE_ROOT))
     except ConfigError as error:
+        # Версию печатаем до разбора настроек: по логу панели должно быть
+        # видно, какая версия упала, даже если запуск не дошёл до цикла.
+        log(f"старт модуля v{__version__}", always=True)
         log(f"ошибка настроек: {error}", "warn")
         return EXIT_FAILED
 
-    log("старт модуля")
+    # Первая строка лога — версия: в панели видно только лог, и по нему
+    # должно быть понятно, какая версия запущена и не устарел ли клон.
+    # always=True: при LOG_LEVEL=warn версия не должна исчезать из лога.
+    log(f"старт модуля v{__version__}", always=True)
     log(
         f"репозитории ({len(settings.github_repos)}): "
         f"{', '.join(settings.github_repos)}, интервал опроса {settings.poll_seconds:g} с"

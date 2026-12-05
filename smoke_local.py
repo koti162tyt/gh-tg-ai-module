@@ -1389,6 +1389,110 @@ def test_state_shape_fixes(state_dir: Path) -> None:
     )
 
 
+def test_versioning() -> None:
+    """Версия: формат, две копии, первая строка лога.
+
+    Главная проверка здесь — совпадение версии в core/__init__.py и
+    module.yaml. Две копии одного значения без проверки разъезжаются молча,
+    и тогда в логе панели оказывается одна версия, а в манифесте другая.
+    """
+    import io
+    import re
+    from contextlib import redirect_stdout
+
+    import core
+    import bot as bot_module
+
+    print("\n[25] версионирование")
+
+    version = getattr(core, "__version__", "")
+    check("версия читается из core.__version__", bool(version), repr(version))
+
+    # Формат проверяется регэкспом, а не «не пустая»: строка "0.1" или "v1"
+    # не должна считаться верной, иначе SemVer нарушится незаметно.
+    semver = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
+                        r"(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
+    check(
+        f"версия соответствует SemVer X.Y.Z: {version}",
+        bool(semver.match(version)),
+        version,
+    )
+
+    # ГЛАВНОЕ: две копии обязаны совпадать.
+    manifest_path = MODULE_ROOT / "module.yaml"
+    manifest_text = manifest_path.read_text(encoding="utf-8")
+    match = re.search(r'^version:\s*"?([^"\n]+?)"?\s*$', manifest_text, re.MULTILINE)
+    manifest_version = match.group(1).strip() if match else ""
+    check(
+        "версия в module.yaml совпадает с core.__version__",
+        manifest_version == version,
+        f"module.yaml: {manifest_version!r}, core: {version!r}",
+    )
+    check(
+        "версия в module.yaml соответствует SemVer",
+        bool(semver.match(manifest_version)),
+        manifest_version,
+    )
+
+    # Версия должна быть видна в панели: первая строка лога при старте.
+    # Проверяем ОБА пути — ошибку настроек (без сети) и успешный старт.
+    # exactly так и нашёлся дефект: при LOG_LEVEL=warn строка с версией
+    # отфильтровывалась, и версия пропадала из лога ровно там, где нужна.
+    saved = {name: os.environ.get(name) for name in
+             ("TELEGRAM_BOT_TOKEN", "GITHUB_TOKEN", "AI_API_KEY", "GITHUB_REPO",
+              "GITHUB_REPOS", "LOG_LEVEL")}
+    for name in saved:
+        if name != "LOG_LEVEL":
+            os.environ.pop(name, None)
+    os.environ["LOG_LEVEL"] = "warn"
+    buffer = io.StringIO()
+    try:
+        with redirect_stdout(buffer):
+            bot_module.run(["--once"])
+    finally:
+        for name, value in saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+    lines = [line for line in buffer.getvalue().splitlines() if line.strip()]
+    first = lines[0] if lines else ""
+    check("лог при старте не пуст", bool(lines), "вывода нет")
+    check(
+        "первая строка лога содержит версию (при ошибке настроек)",
+        f"v{version}" in first,
+        first[:160],
+    )
+    check(
+        "первая строка лога — про старт модуля",
+        "старт модуля" in first,
+        first[:160],
+    )
+    check(
+        "версия видна даже при LOG_LEVEL=warn",
+        f"v{version}" in buffer.getvalue(),
+        buffer.getvalue()[:200],
+    )
+
+    # CHANGELOG обязан содержать текущую версию: иначе релиз выпускается
+    # без записи о том, что в нём изменилось.
+    changelog_path = MODULE_ROOT / "CHANGELOG.md"
+    check("CHANGELOG.md существует", changelog_path.is_file(), str(changelog_path))
+    if changelog_path.is_file():
+        changelog = changelog_path.read_text(encoding="utf-8")
+        check(
+            f"в CHANGELOG есть раздел {version}",
+            f"[{version}]" in changelog,
+            "раздела для текущей версии нет",
+        )
+        for heading in ("Добавлено", "Исправлено", "Изменено"):
+            check(
+                f"в CHANGELOG есть подраздел «{heading}»",
+                f"### {heading}" in changelog,
+            )
+
+
 # ============================================================
 # Запуск
 # ============================================================
@@ -1434,6 +1538,7 @@ def main() -> int:
         test_bot_log_levels()
         test_state_shape_fixes(temp_dir)
         test_multi_repo(base, temp_dir)
+        test_versioning()
     finally:
         server.shutdown()
         server.server_close()
