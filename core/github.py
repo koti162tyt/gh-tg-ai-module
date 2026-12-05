@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import base64
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -247,6 +248,48 @@ def check_allowed(method: str, path: str) -> None:
         "и репозиторий. Всё остальное отклоняется до сети (Р-4, Р-10); "
         "если вызов действительно нужен — его вносят в ALLOWED_CALLS явно"
     )
+
+
+@dataclass
+class CiVerdict:
+    """Сводный вердикт проверок CI по одному коммиту.
+
+    Читаются ОБА источника GitHub: check-runs (Actions и современные
+    интеграции) и commit statuses (старый механизм, им пользуются
+    репозитории без Actions). Опрос только одного даёт ложное «проверок
+    нет» — это прямо описано в .docs/harness/architecture.md, раздел 2.8.
+
+    state — строго одно из:
+      * "none"    — проверок нет вообще. Это НЕ зелёный: отсутствие
+                    проверок не равно «проверки прошли» (Р-5);
+      * "pending" — что-то ещё выполняется;
+      * "red"     — хотя бы одна проверка провалена;
+      * "green"   — проверки есть, все завершены и успешны.
+    """
+
+    state: str
+    total: int = 0
+    failed: list[str] = field(default_factory=list)
+    reason: str = ""
+
+    @property
+    def is_green(self) -> bool:
+        return self.state == "green"
+
+
+# conclusion у check-run, означающий успех. neutral и skipped считаются
+# успехом: GitHub рассматривает их как «проверка не возражает».
+CI_SUCCESS_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
+
+# conclusion у check-run, означающий провал.
+CI_FAILURE_CONCLUSIONS = frozenset(
+    {"failure", "cancelled", "timed_out", "action_required", "startup_failure"}
+)
+
+# state у комбинированного commit status.
+CI_STATUS_SUCCESS = frozenset({"success"})
+CI_STATUS_FAILURE = frozenset({"failure", "error"})
+CI_STATUS_PENDING = frozenset({"pending"})
 
 
 @dataclass
@@ -625,3 +668,296 @@ class GitHubClient:
                 )
             )
         return result
+
+    # ---------- запись: ветки, коммиты, PR, комментарии, мердж ----------
+    #
+    # Все методы ниже идут через self._request, то есть через шов, где стоит
+    # check_allowed. Это не стилистика: обход _request означал бы и обход
+    # запрета Р-4/Р-10. Проверка №16 в smoke_local.py сверяет число вызовов
+    # check_allowed с числом запросов, дошедших до заглушки, — она упадёт,
+    # если какой-то метод пойдёт мимо шва.
+
+    def _ref_sha(self, repo: str, branch: str) -> str:
+        """sha вершины ветки. Отдельный помощник, чтобы ошибка была внятной.
+
+        Используется GET /git/refs/heads/{branch} — МНОЖЕСТВЕННОЕ число,
+        GitHub отдаёт массив (так этот путь и разрешён в белом списке).
+        """
+        refs = self._get(f"/repos/{repo}/git/refs/heads/{branch}")
+        if isinstance(refs, list):
+            if not refs:
+                raise GitHubError(
+                    f"в репозитории {repo} нет ветки {branch!r} — "
+                    "создай её через create_branch или укажи существующую"
+                )
+            first = refs[0] if isinstance(refs[0], dict) else {}
+        elif isinstance(refs, dict):
+            # На случай, если прокси вернёт объект вместо массива.
+            first = refs
+        else:
+            first = {}
+
+        sha = ((first.get("object") or {}).get("sha")) or first.get("sha")
+        if not isinstance(sha, str) or not sha:
+            raise GitHubError(
+                f"не удалось получить sha ветки {branch!r} в репозитории {repo}"
+            )
+        return sha
+
+    def create_branch(self, repo: str, branch: str, from_branch: str = "main") -> str:
+        """Создаёт ветку от from_branch и возвращает sha её вершины."""
+        base_sha = self._ref_sha(repo, from_branch)
+        data = self._request(
+            "POST",
+            f"/repos/{repo}/git/refs",
+            payload={"ref": f"refs/heads/{branch}", "sha": base_sha},
+        )
+        if isinstance(data, dict):
+            sha = ((data.get("object") or {}).get("sha")) or data.get("sha")
+            if isinstance(sha, str) and sha:
+                return sha
+        # GitHub может ответить 201 с объектом ref; если sha не разобрали,
+        # возвращаем базовый — ветка только что создана от него.
+        return base_sha
+
+    def commit_files(self, repo: str, branch: str, files: dict[str, str], message: str) -> str:
+        """Коммитит НАБОР файлов ОДНИМ коммитом и возвращает его sha.
+
+        Важно, почему один коммит: N отдельных коммитов — это N прогонов CI
+        и N промежуточных состояний репозитория, где код не собирается. Ветка
+        получает одно атомарное изменение.
+
+        branch ОБЯЗАТЕЛЕН и не имеет значения по умолчанию: тихой записи в main
+        быть не должно, ветку выбирает вызывающий код (Р-5).
+
+        files — путь в репозитории -> полный текст файла.
+        """
+        if not files:
+            raise GitHubError("commit_files: нечего коммитить — список файлов пуст")
+
+        # 1. Вершина ветки и дерево её коммита.
+        head_sha = self._ref_sha(repo, branch)
+        commit = self._get(f"/repos/{repo}/git/commits/{head_sha}")
+        base_tree = (commit.get("tree") or {}).get("sha") if isinstance(commit, dict) else None
+        if not isinstance(base_tree, str) or not base_tree:
+            raise GitHubError(
+                f"не удалось получить дерево коммита {head_sha} в {repo}/{branch}"
+            )
+
+        # 2. Блобы: содержимое файла в base64, как требует Git Data API.
+        entries: list[dict[str, object]] = []
+        for path, content in files.items():
+            blob = self._request(
+                "POST",
+                f"/repos/{repo}/git/blobs",
+                payload={
+                    "content": base64.b64encode((content or "").encode("utf-8")).decode("ascii"),
+                    "encoding": "base64",
+                },
+            )
+            blob_sha = blob.get("sha") if isinstance(blob, dict) else None
+            if not isinstance(blob_sha, str) or not blob_sha:
+                raise GitHubError(f"не удалось создать блоб для файла {path!r}")
+            entries.append({"path": path, "mode": "100644", "type": "blob", "sha": blob_sha})
+
+        # 3. Новое дерево поверх существующего: остальные файлы сохраняются.
+        tree = self._request(
+            "POST",
+            f"/repos/{repo}/git/trees",
+            payload={"base_tree": base_tree, "tree": entries},
+        )
+        tree_sha = tree.get("sha") if isinstance(tree, dict) else None
+        if not isinstance(tree_sha, str) or not tree_sha:
+            raise GitHubError("не удалось создать дерево для коммита")
+
+        # 4. Один коммит с одним родителем.
+        new_commit = self._request(
+            "POST",
+            f"/repos/{repo}/git/commits",
+            payload={"message": message, "tree": tree_sha, "parents": [head_sha]},
+        )
+        new_sha = new_commit.get("sha") if isinstance(new_commit, dict) else None
+        if not isinstance(new_sha, str) or not new_sha:
+            raise GitHubError("GitHub не вернул sha созданного коммита")
+
+        # 5. Двигаем ветку на новый коммит.
+        self._request(
+            "PATCH",
+            f"/repos/{repo}/git/refs/heads/{branch}",
+            payload={"sha": new_sha, "force": False},
+        )
+        return new_sha
+
+    def open_pull(self, repo: str, title: str, head: str, base: str, body: str = "") -> int:
+        """Открывает pull request и возвращает его номер."""
+        data = self._request(
+            "POST",
+            f"/repos/{repo}/pulls",
+            payload={"title": title, "head": head, "base": base, "body": body},
+        )
+        number = data.get("number") if isinstance(data, dict) else None
+        if not isinstance(number, int):
+            raise GitHubError(f"GitHub не вернул номер PR для {title!r}")
+        return number
+
+    def comment_issue(self, repo: str, number: int, body: str) -> int:
+        """Оставляет комментарий в issue или PR, возвращает id комментария."""
+        data = self._request(
+            "POST",
+            f"/repos/{repo}/issues/{number}/comments",
+            payload={"body": body},
+        )
+        comment_id = data.get("id") if isinstance(data, dict) else None
+        if not isinstance(comment_id, int):
+            raise GitHubError(f"GitHub не вернул id комментария в {repo}#{number}")
+        return comment_id
+
+    # ---------- CI ----------
+
+    def ci_verdict(self, repo: str, ref: str) -> CiVerdict:
+        """Сводит check-runs и commit statuses в один вердикт по коммиту ref.
+
+        Читаются оба источника: Actions пишут в check-runs, старые интеграции —
+        в statuses. Опрос только одного даёт ложное «проверок нет».
+
+        Правило сведения: зелёный только когда зелены оба непустых источника.
+        Один зелёный источник при другом пустом — зелёный: это норма, когда
+        репозиторий пользуется только Actions или только statuses.
+        """
+        runs_data = self._get(f"/repos/{repo}/commits/{ref}/check-runs")
+        status_data = self._get(f"/repos/{repo}/commits/{ref}/status")
+
+        run_list: list[dict] = []
+        if isinstance(runs_data, dict) and isinstance(runs_data.get("check_runs"), list):
+            run_list = [row for row in runs_data["check_runs"] if isinstance(row, dict)]
+        elif isinstance(runs_data, list):
+            run_list = [row for row in runs_data if isinstance(row, dict)]
+
+        run_total = (
+            runs_data.get("total_count")
+            if isinstance(runs_data, dict) and isinstance(runs_data.get("total_count"), int)
+            else len(run_list)
+        )
+
+        status_state = ""
+        status_total = 0
+        if isinstance(status_data, dict):
+            raw_state = str(status_data.get("state") or "").lower()
+            raw_total = status_data.get("total_count")
+            status_total = raw_total if isinstance(raw_total, int) else 0
+
+            # КЛЮЧЕВОЙ МОМЕНТ, из-за которого гейт раньше не работал.
+            # GitHub отдаёт state="pending" вместе с total_count=0, когда
+            # статусов НЕТ ВООБЩЕ. Документация говорит прямо: «pending if
+            # there are no statuses or a context is pending». То есть одно
+            # слово означает две разные вещи, и различает их только
+            # total_count.
+            #
+            # Пока state читался без этой проверки, «статусов нет» выглядело
+            # как «статус выполняется»: репозиторий на одних GitHub Actions
+            # (у него ни одного commit status) получал pending навсегда, и
+            # мердж был невозможен в принципе.
+            if status_total > 0:
+                status_state = raw_state
+            else:
+                # Статусов нет — поле state не значит ничего, игнорируем его
+                # целиком: и для pending, и для failure, и для success.
+                status_state = ""
+
+        total = int(run_total) + int(status_total)
+        if total == 0 and not run_list:
+            return CiVerdict(state="none", total=0, reason="проверок нет")
+
+        # --- ожидание: что-то ещё не завершилось ---
+        for row in run_list:
+            if str(row.get("status") or "").lower() not in ("completed", ""):
+                name = str(row.get("name") or "проверка")
+                return CiVerdict(
+                    state="pending",
+                    total=total,
+                    reason=f"проверка {name!r} ещё выполняется",
+                )
+        if status_state in CI_STATUS_PENDING:
+            return CiVerdict(
+                state="pending", total=total, reason="статус коммита ещё выполняется"
+            )
+
+        # --- провал: любая неуспешная проверка ---
+        failed: list[str] = []
+        for row in run_list:
+            conclusion = str(row.get("conclusion") or "").lower()
+            if conclusion in CI_FAILURE_CONCLUSIONS:
+                failed.append(str(row.get("name") or "проверка"))
+            elif conclusion and conclusion not in CI_SUCCESS_CONCLUSIONS:
+                # Неизвестный conclusion трактуем как провал: безопаснее
+                # отказать в мердже, чем слить непроверенное.
+                failed.append(str(row.get("name") or conclusion))
+        if status_state in CI_STATUS_FAILURE:
+            failed.append(f"статус коммита: {status_state}")
+
+        if failed:
+            return CiVerdict(
+                state="red",
+                total=total,
+                failed=failed,
+                reason="провалены проверки: " + ", ".join(failed),
+            )
+
+        # --- проверки есть, все завершены и успешны ---
+        if total == 0:
+            # Сюда попадаем, если источники отдали пустые массивы и пустой
+            # state: это то же «проверок нет», а не зелёный.
+            return CiVerdict(state="none", total=0, reason="проверок нет")
+
+        return CiVerdict(state="green", total=total, reason="все проверки успешны")
+
+    # ---------- мердж с гейтом ----------
+
+    def merge_pull(self, repo: str, number: int, method: str = "merge") -> str:
+        """Мерджит PR ТОЛЬКО при зелёном CI и возвращает sha результата.
+
+        Вердикт читается ЗДЕСЬ, а не принимается аргументом. Если бы вердикт
+        передавали снаружи, вызывающий код мог бы прислать «green» для
+        непроверенного коммита — то есть гейт был бы декоративным.
+
+        Защита от гонки: в теле PUT передаётся sha проверенного коммита.
+        Между чтением вердикта и мерджем head мог обновиться — GitHub откажет,
+        если sha не совпадает, и в main не попадёт код, который никто не
+        проверял.
+        """
+        pull = self._get(f"/repos/{repo}/pulls/{number}")
+        if not isinstance(pull, dict):
+            raise GitHubError(f"GitHub не вернул данные PR #{number} в {repo}")
+
+        head_sha = ((pull.get("head") or {}).get("sha"))
+        if not isinstance(head_sha, str) or not head_sha:
+            raise GitHubError(f"не удалось определить head.sha у PR #{number} в {repo}")
+
+        verdict = self.ci_verdict(repo, head_sha)
+        if not verdict.is_green:
+            # Отказ ДО сети: PUT не отправляется вовсе.
+            if verdict.state == "none":
+                detail = "проверок нет — это не то же самое, что проверки прошли"
+            elif verdict.state == "pending":
+                detail = f"проверки ещё идут ({verdict.reason})"
+            else:
+                detail = verdict.reason or "проверки провалены"
+            raise GitHubError(
+                f"мердж PR #{number} в {repo} отменён: {detail}. "
+                "Р-5: мердж только после зелёного CI"
+            )
+
+        data = self._request(
+            "PUT",
+            f"/repos/{repo}/pulls/{number}/merge",
+            payload={"merge_method": method, "sha": head_sha},
+        )
+        if isinstance(data, dict):
+            merged = data.get("sha")
+            if isinstance(merged, str) and merged:
+                return merged
+            if data.get("merged") is False:
+                raise GitHubError(
+                    f"GitHub отказал в мердже PR #{number}: {data.get('message') or 'без описания'}"
+                )
+        return head_sha

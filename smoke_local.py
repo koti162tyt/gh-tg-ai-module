@@ -82,6 +82,21 @@ class Handler(BaseHTTPRequestHandler):
     request_log: list[tuple[str, str]] = []
     created_repos: list[dict] = []
 
+    # ---------- состояние для раздела [27] ----------
+    # Вердикт CI переключается между прогонами: один прогон проверяет все
+    # четыре состояния (green/red/pending/none) и гейт мерджа для каждого.
+    check_runs: list[dict] = []
+    # Умолчание — РЕАЛЬНЫЙ ответ GitHub, а не удобная форма: когда статусов
+    # нет вовсе, GitHub присылает state="pending" вместе с total_count=0.
+    # Документация: «pending if there are no statuses or a context is pending».
+    # Заглушка раньше отдавала state="" — и гейт, сломанный на "pending",
+    # прекрасно проходил тесты. Тест проверял нашу фантазию о форме ответа.
+    status_state: str = "pending"
+    status_total_count: int = 0
+    pull_head_sha: str = "head-sha-verified"
+    git_calls: list[tuple[str, dict]] = []
+    merge_calls: list[dict] = []
+
     # ---------- служебное ----------
 
     def log_message(self, *args) -> None:  # тишина в выводе теста
@@ -166,6 +181,39 @@ class Handler(BaseHTTPRequestHandler):
                     {"user": {"login": "dave"}, "body": "Починим в 1.4.1"},
                 ]
             )
+
+        # ---------- git-объекты (раздел [27]) ----------
+        # GET /git/refs/heads/{branch} — множественное число, отдаёт массив.
+        if "/git/refs/heads/" in path:
+            return self._json(
+                [{"ref": path.split("/git/refs/", 1)[1], "object": {"sha": "base-sha"}}]
+            )
+        if "/git/commits/" in path:
+            return self._json({"sha": "base-sha", "tree": {"sha": "base-tree"}})
+
+        # ---------- CI: два источника, состояние переключается ----------
+        if path.endswith("/check-runs"):
+            return self._json(
+                {"total_count": len(Handler.check_runs), "check_runs": Handler.check_runs}
+            )
+        if path.endswith("/status"):
+            return self._json(
+                {
+                    "state": Handler.status_state,
+                    "total_count": Handler.status_total_count,
+                    "statuses": [],
+                }
+            )
+
+        if "/pulls/" in path:
+            return self._json(
+                {
+                    "number": 42,
+                    "head": {"sha": Handler.pull_head_sha},
+                    "base": {"ref": "main"},
+                    "state": "open",
+                }
+            )
         if path == "/repos/owner/repo/releases":
             return self._json([])
         if path == "/repos/owner/second/releases":
@@ -181,6 +229,34 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         Handler.request_log.append(("POST", path))
         payload = self._body()
+
+        # ---------- запись: git, PR, комментарии (раздел [27]) ----------
+        if path.endswith("/git/blobs"):
+            Handler.git_calls.append(("blob", payload))
+            return self._json({"sha": f"blob{len(Handler.git_calls)}"}, 201)
+
+        if path.endswith("/git/trees"):
+            Handler.git_calls.append(("tree", payload))
+            return self._json({"sha": "tree-new"}, 201)
+
+        if path.endswith("/git/commits"):
+            Handler.git_calls.append(("commit", payload))
+            return self._json({"sha": "commit-new"}, 201)
+
+        if path.endswith("/git/refs"):
+            Handler.git_calls.append(("ref", payload))
+            return self._json(
+                {"ref": payload.get("ref"), "object": {"sha": payload.get("sha")}},
+                201,
+            )
+
+        if path.endswith("/pulls"):
+            Handler.git_calls.append(("pull", payload))
+            return self._json({"number": 42}, 201)
+
+        if "/issues/" in path and path.endswith("/comments"):
+            Handler.git_calls.append(("comment", payload))
+            return self._json({"id": 777}, 201)
 
         # Создание репозитория (Р-10): единственный разрешённый admin-вызов.
         if path == "/user/repos":
@@ -216,6 +292,26 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": True, "result": {"message_id": len(Handler.sent_messages)}})
 
         return self._json({"ok": False, "description": "unknown method"}, 404)
+
+    def do_PATCH(self) -> None:
+        """PATCH /git/refs/heads/{branch}: сдвиг ветки на новый коммит."""
+        path = self.path.split("?")[0]
+        Handler.request_log.append(("PATCH", path))
+        payload = self._body()
+        if "/git/refs/heads/" in path:
+            Handler.git_calls.append(("ref-patch", payload))
+            return self._json({"ref": path, "object": {"sha": payload.get("sha")}})
+        return self._json({"message": "not found"}, 404)
+
+    def do_PUT(self) -> None:
+        """PUT /pulls/{n}/merge: мердж. Записывает тело для проверки sha."""
+        path = self.path.split("?")[0]
+        Handler.request_log.append(("PUT", path))
+        payload = self._body()
+        if path.endswith("/merge"):
+            Handler.merge_calls.append(payload)
+            return self._json({"merged": True, "sha": "merge-result-sha"})
+        return self._json({"message": "not found"}, 404)
 
 
 def serve() -> ThreadingHTTPServer:
@@ -1694,6 +1790,284 @@ def test_discover_all(base_url: str, state_dir: Path) -> None:
                 os.environ[name] = value
 
 
+def test_write_methods(base_url: str) -> None:
+    """Методы записи в GitHub и гейт CI перед мерджем (раздел [27])."""
+    import core.github as github_module
+    from core.github import ForbiddenGitHubCall, GitHubClient, GitHubError
+
+    print("\n[27] методы записи и гейт CI")
+
+    client = GitHubClient("token", base_url)
+    repo = "owner/repo"
+
+    def reset():
+        Handler.request_log.clear()
+        Handler.git_calls.clear()
+        Handler.merge_calls.clear()
+
+    def count(method: str, suffix: str) -> int:
+        return len([e for e in Handler.request_log if e[0] == method and e[1].endswith(suffix)])
+
+    # ---------- 1. create_branch ----------
+    reset()
+    sha = client.create_branch(repo, "ai/feature", from_branch="main")
+    check("create_branch вернул sha", sha == "base-sha", str(sha))
+    check("create_branch: POST /git/refs дошёл", count("POST", "/git/refs") == 1,
+          str(Handler.request_log))
+    check("create_branch: GET вершин�� ветки был", count("GET", "/git/refs/heads/main") == 1)
+
+    # ---------- 2. commit_files: ОДИН коммит на два файла ----------
+    reset()
+    new_sha = client.commit_files(
+        repo,
+        "ai/feature",
+        {"a.py": "print(1)\n", "b.py": "print(2)\n"},
+        "добавить два файла",
+    )
+    commits = count("POST", "/git/commits")
+    patches = count("PATCH", "/git/refs/heads/ai/feature")
+    contents = count("PUT", "/contents")
+    blobs = count("POST", "/git/blobs")
+    check("commit_files вернул sha коммита", new_sha == "commit-new", str(new_sha))
+    check("commit_files: ровно ОДИН POST /git/commits", commits == 1, str(commits))
+    check("commit_files: ровно ОДИН PATCH /git/refs", patches == 1, str(patches))
+    check("commit_files: два блоба на два файла", blobs == 2, str(blobs))
+    check("commit_files: не пошёл через PUT /contents", contents == 0, str(contents))
+    commit_payloads = [p for kind, p in Handler.git_calls if kind == "commit"]
+    check(
+        "commit_files: у коммита один родитель и base_tree",
+        bool(commit_payloads)
+        and commit_payloads[0].get("parents") == ["base-sha"]
+        and commit_payloads[0].get("message") == "добавить два файла",
+        str(commit_payloads[:1]),
+    )
+    tree_payloads = [p for kind, p in Handler.git_calls if kind == "tree"]
+    check(
+        "commit_files: дерево строится поверх base_tree",
+        bool(tree_payloads) and tree_payloads[0].get("base_tree") == "base-tree",
+        str(tree_payloads[:1]),
+    )
+
+    # ---------- 3. commit_files без branch ----------
+    try:
+        client.commit_files(repo, files={"a.py": "x"}, message="без ветки")  # type: ignore[call-arg]
+    except TypeError:
+        check("commit_files без branch даёт TypeError (тихого main нет)", True)
+    except Exception as error:  # noqa: BLE001
+        check("commit_files без branch даёт TypeError (тихого main нет)", False,
+              f"{type(error).__name__}: {error}")
+    else:
+        check("commit_files без branch даёт TypeError (тихого main нет)", False,
+              "вызов прошёл без ветки")
+
+    # ---------- 4. open_pull ----------
+    reset()
+    number = client.open_pull(repo, "Заголовок", "ai/feature", "main", body="описание")
+    check("open_pull вернул номер PR", number == 42, str(number))
+    check("open_pull: POST /pulls дошёл", count("POST", "/pulls") == 1)
+
+    # ---------- 5. comment_issue ----------
+    reset()
+    comment_id = client.comment_issue(repo, 7, "готово")
+    check("comment_issue вернул id", comment_id == 777, str(comment_id))
+    check("comment_issue: POST /issues/7/comments дошёл",
+          count("POST", "/issues/7/comments") == 1, str(Handler.request_log))
+
+    # ---------- 6-10. вердикты CI ----------
+    def set_ci(runs=None, status=None, total=0):
+        """Готовит ответ заглушки в той же форме, что присылает GitHub.
+
+        Умолчание status="pending" при total=0 — это НЕ удобная заглушка, а
+        реальный ответ GitHub для коммита без commit statuses. Пока здесь
+        стояло "", гейт с дефектом «pending при отсутствии статусов» проходил
+        тесты: тест проверял нашу фантазию о форме ответа, а не жизнь.
+        """
+        Handler.check_runs = runs or []
+        Handler.status_state = "pending" if status is None else status
+        Handler.status_total_count = total
+
+    # --- ГЛАВНАЯ ПРОВЕРКА ЗАДАЧИ: Actions зелёные, statuses ОТСУТСТВУЮТ ---
+    set_ci([{"name": "tests", "status": "completed", "conclusion": "success"}],
+           status="pending", total=0)
+    verdict = client.ci_verdict(repo, "abc")
+    check("ci: Actions зелёные БЕЗ statuses (state=pending,total=0) -> green",
+          verdict.state == "green", f"{verdict.state}: {verdict.reason}")
+
+    set_ci([], status="success", total=1)
+    check("ci: только старые statuses -> green", client.ci_verdict(repo, "abc").state == "green",
+          client.ci_verdict(repo, "abc").state)
+
+    set_ci([{"name": "tests", "status": "completed", "conclusion": "failure"}],
+           status="success", total=1)
+    verdict = client.ci_verdict(repo, "abc")
+    check("ci: провал check-run при зелёном status -> red", verdict.state == "red", verdict.state)
+    check("ci: имя проваленной проверки в вердикте", "tests" in verdict.failed, str(verdict.failed))
+
+    # --- всё пусто в реальной форме GitHub ---
+    set_ci([], status="pending", total=0)
+    verdict = client.ci_verdict(repo, "abc")
+    check("ci: оба источника пусты (state=pending,total=0) -> none",
+          verdict.state == "none", f"{verdict.state}: {verdict.reason}")
+    check("ci: none говорит «проверок нет»", "проверок нет" in verdict.reason, verdict.reason)
+
+    # --- реальный pending не должен сломаться: статус ЕСТЬ, он идёт ---
+    set_ci([], status="pending", total=1)
+    verdict = client.ci_verdict(repo, "abc")
+    check("ci: status pending при total=1 -> pending", verdict.state == "pending",
+          f"{verdict.state}: {verdict.reason}")
+
+    set_ci([], status="failure", total=1)
+    check("ci: status failure при total=1 -> red",
+          client.ci_verdict(repo, "abc").state == "red",
+          client.ci_verdict(repo, "abc").state)
+
+    # --- провал Actions при отсутствии statuses не должен стать pending ---
+    set_ci([{"name": "tests", "status": "completed", "conclusion": "failure"}],
+           status="pending", total=0)
+    verdict = client.ci_verdict(repo, "abc")
+    check("ci: провал Actions без statuses -> red, а не pending",
+          verdict.state == "red", f"{verdict.state}: {verdict.reason}")
+
+    # ---------- 11-14. гейт мерджа ----------
+    def expect_refused(label: str, runs, status, total, expect_text: str = ""):
+        set_ci(runs, status, total)
+        reset()
+        raised = None
+        try:
+            client.merge_pull(repo, 42)
+        except GitHubError as error:
+            raised = error
+        except Exception as error:  # noqa: BLE001
+            raised = error
+        check(f"мердж при {label} отклонён", raised is not None,
+              "исключения не было — мердж прошёл")
+        check(f"мердж при {label}: PUT не дошёл до заглушки",
+              not [e for e in Handler.request_log if e[0] == "PUT"],
+              str(Handler.request_log))
+        if expect_text and raised is not None:
+            check(f"мердж при {label}: в отказе есть «{expect_text}»",
+                  expect_text in str(raised), str(raised)[:160])
+
+    expect_refused("none", [], "pending", 0, "проверок нет")
+    expect_refused("red", [{"name": "tests", "status": "completed", "conclusion": "failure"}],
+                   "pending", 0)
+    expect_refused("pending", [{"name": "tests", "status": "in_progress", "conclusion": None}],
+                   "pending", 0)
+    # Отдельно: гейт держит при статусах, которые ЕСТЬ (реальный pending).
+    expect_refused("реальный pending statuses", [], "pending", 1, "идут")
+
+    # --- сквозная: репозиторий на одних Actions, статусов нет ---
+    # Раньше этот мердж отклонялся навсегда с «проверки ещё идут»: это и был
+    # дефект. Теперь PUT обязан дойти. Исключение ловим, чтобы при регрессе
+    # получить FAIL-строку, а не падение прогона трейсбеком.
+    set_ci([{"name": "tests", "status": "completed", "conclusion": "success"}],
+           status="pending", total=0)
+    reset()
+    merged = None
+    merge_error = None
+    try:
+        merged = client.merge_pull(repo, 42)
+    except Exception as error:  # noqa: BLE001 — фиксируем как провал проверки
+        merge_error = error
+    check(
+        "сквозная: мердж на одних Actions проходит (ранее отклонялся)",
+        merged == "merge-result-sha",
+        f"{type(merge_error).__name__}: {merge_error}" if merge_error else str(merged),
+    )
+    check("сквозная: PUT /pulls/42/merge дошёл до заглушки",
+          len(Handler.merge_calls) == 1, str(Handler.request_log))
+    if Handler.merge_calls:
+        check("сквозная: в теле sha проверенного коммита",
+              Handler.merge_calls[0].get("sha") == Handler.pull_head_sha,
+              str(Handler.merge_calls[0]))
+
+    # Мердж при зелёном вердикте: статусов нет (реальная форма GitHub).
+    # Исключение ловим — при регрессе должна быть FAIL-строка, а не падение.
+    set_ci([{"name": "tests", "status": "completed", "conclusion": "success"}],
+           status="pending", total=0)
+    reset()
+    merged = None
+    merge_error = None
+    try:
+        merged = client.merge_pull(repo, 42)
+    except Exception as error:  # noqa: BLE001
+        merge_error = error
+    check("мердж при green прошёл", merged == "merge-result-sha",
+          f"{type(merge_error).__name__}: {merge_error}" if merge_error else str(merged))
+    check("мердж при green: PUT дошёл", len(Handler.merge_calls) == 1, str(Handler.merge_calls))
+    if Handler.merge_calls:
+        payload = Handler.merge_calls[0]
+        check(
+            "мердж при green: в теле sha проверенного коммита",
+            payload.get("sha") == Handler.pull_head_sha,
+            str(payload),
+        )
+        check("мердж при green: метод мерджа передан",
+              payload.get("merge_method") == "merge", str(payload))
+
+    # ---------- 15. запрет по-прежнему работает через клиент ----------
+    reset()
+    raised = None
+    try:
+        client._request("DELETE", f"/repos/{repo}")
+    except ForbiddenGitHubCall as error:
+        raised = error
+    check("запрещённый DELETE отклонён клиентом", isinstance(raised, ForbiddenGitHubCall),
+          type(raised).__name__ if raised else "исключения не было")
+    check("запрещённый DELETE не дошёл до заглушки", not Handler.request_log,
+          str(Handler.request_log))
+
+    # ---------- 16. ДОКАЗАТЕЛЬСТВО ШВА ----------
+    # Подменяем check_allowed счётчиком: каждый вызов шва считается. Затем
+    # сверяем с числом запросов, реально дошедших до заглушки. Если новый
+    # метод пойдёт мимо _request, он не вызовет check_allowed, и счётчики
+    # разойдутся. Это и есть доказательство отсутствия обхода, а не слова.
+    calls = {"check": 0}
+    original_check = github_module.check_allowed
+
+    def counting_check(method, path):
+        calls["check"] += 1
+        return original_check(method, path)
+
+    github_module.check_allowed = counting_check
+    try:
+        set_ci([{"name": "tests", "status": "completed", "conclusion": "success"}],
+               status="pending", total=0)
+        reset()
+        probe = GitHubClient("token", base_url)
+        # Каждый вызов в своей защите: цель здесь — сверить счётчики шва, а
+        # не проверить гейт. Если один метод откажет (как при регрессе гейта),
+        # это не должно ронять весь прогон трейсбеком — падение покажут
+        # отдельные проверки выше.
+        for call in (
+            lambda: probe.create_branch(repo, "ai/probe"),
+            lambda: probe.commit_files(repo, "ai/probe", {"x.py": "x"}, "проба"),
+            lambda: probe.open_pull(repo, "проба", "ai/probe", "main"),
+            lambda: probe.comment_issue(repo, 1, "проба"),
+            lambda: probe.ci_verdict(repo, "abc"),
+            lambda: probe.merge_pull(repo, 42),
+        ):
+            try:
+                call()
+            except Exception:  # noqa: BLE001 — счётчики важны, не результат
+                pass
+        reached = len(Handler.request_log)
+        checked = calls["check"]
+    finally:
+        github_module.check_allowed = original_check
+
+    check(
+        "шов: число вызовов check_allowed == числу запросов до заглушки",
+        checked == reached,
+        f"check_allowed={checked}, запросов={reached}",
+    )
+    check(
+        "шов: проверка не пустая (запросы были)",
+        reached > 0 and checked > 0,
+        f"проверено {checked}, дошло {reached}",
+    )
+
+
 # ============================================================
 # Запуск
 # ============================================================
@@ -1746,6 +2120,7 @@ def main() -> int:
         test_multi_repo(base, temp_dir)
         test_versioning()
         test_discover_all(base, temp_dir)
+        test_write_methods(base)
     finally:
         server.shutdown()
         server.server_close()
