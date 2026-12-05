@@ -1,0 +1,257 @@
+"""Логика модуля, отделённая от запуска.
+
+Worker ничего не знает про сигналы, stdin и код выхода — этим занимается
+точка входа bot.py. Так логику можно прогнать в тесте без процессов и таймеров.
+
+Один тик:
+    1. GitHub отдаёт последние события включённых типов;
+    2. события, чьи отпечатки уже в state.json, пропускаются;
+    3. для нового события спрашивается сводка у нейросети;
+    4. собирается HTML-сообщение и уходит в Telegram;
+    5. отпечаток помечается отправленным.
+
+Порядок «сначала отправили, потом пометили» важен: если процесс упадёт между
+шагами, событие лучше отправить дважды, чем потерять совсем.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import time
+
+# Пакет core лежит рядом с этим файлом: путь считаем от файла, а не от cwd,
+# потому что панель может запустить процесс из любого каталога.
+MODULE_ROOT = os.path.dirname(os.path.abspath(__file__))
+if MODULE_ROOT not in sys.path:
+    sys.path.insert(0, MODULE_ROOT)
+
+from core.ai import AIClient, AIError, parse_summary
+from core.config import Settings
+from core.format import build_error_notice, build_message
+from core.github import GitHubClient, Issue
+from core.state import State
+from core.telegram import TelegramClient, TelegramError
+
+# Сколько событий за один тик максимум обрабатываем. При первом запуске
+# история пуста, и без предела в чат улетело бы сразу 30 сообщений.
+MAX_PER_TICK = 5
+
+
+class Worker:
+    """Опрашивает GitHub и отправляет уведомления в Telegram."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        github: GitHubClient | None = None,
+        telegram: TelegramClient | None = None,
+        ai: AIClient | None = None,
+        state: State | None = None,
+    ) -> None:
+        self.settings = settings
+        self.github = github or GitHubClient(
+            settings.github_token, settings.github_repo, settings.github_api_url
+        )
+        self.telegram = telegram or TelegramClient(
+            settings.telegram_token, settings.telegram_chat_id, settings.telegram_api_url
+        )
+        self.ai = ai or AIClient(
+            settings.ai_key,
+            settings.ai_base_url,
+            settings.ai_model,
+            temperature=settings.ai_temperature,
+            max_tokens=settings.ai_max_tokens,
+            timeout=settings.ai_timeout,
+            language=settings.ai_language,
+        )
+        self.state = state or State.load(settings.state_path)
+
+        # Счётчики для финальной строки в лог: по ним видно, что модуль жил.
+        self.polls = 0
+        self.sent = 0
+        self.skipped = 0
+        self.failed = 0
+        self.ai_failures = 0
+
+        # Отметка времени первой проверки: всё, что старше неё, при первом
+        # запуске молча принимается как «история» и не отправляется.
+        self.started_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+        # Первый опрос на пустой истории: без этого в новый чат прилетело бы
+        # тридцать последних issue репозитория.
+        self.baselined = False
+
+    # ---------- служебное ----------
+
+    def log(self, message: str) -> None:
+        if self.settings.log_level == "debug" or not message.startswith("debug:"):
+            print(f"[worker] {message}", flush=True)
+
+    def describe(self) -> None:
+        """Один раз печатает, с чем модуль запустился. Секреты — замаскированы."""
+        self.log("настройки модуля:")
+        for name, value in self.settings.masked():
+            self.log(f"  {name}: {value}")
+        self.log(f"  история отправок: {self.state.size} записей")
+
+    # ---------- проверки на старте ----------
+
+    def preflight(self) -> None:
+        """Проверяет все три сервиса до начала цикла.
+
+        Падать здесь дешевле: панель покажет причину сразу, а не после минуты
+        тишины в чате, когда выяснится, что токен неверный.
+        """
+        login = self.github.verify()
+        self.log(f"GitHub: токен принят, репозиторий {self.github.repo}, владелец {login or '—'}")
+
+        username = self.telegram.verify()
+        self.log(f"Telegram: бот @{username}, чат {self.settings.telegram_chat_id}")
+
+        # Дешёвая проверка модели: если она падает, модуль всё равно работает,
+        # но об этом стоит сказать в логе сразу, а не на первом issue.
+        try:
+            probe = self.ai.complete(
+                [
+                    {"role": "system", "content": "Отвечай одним словом."},
+                    {"role": "user", "content": "скажи: готов"},
+                ]
+            )
+            self.log(f"провайдер {self.settings.ai_provider}/{self.settings.ai_model}: отвечает ({probe[:40]})")
+        except AIError as error:
+            if self.settings.ai_fail_open:
+                self.log(f"провайдер недоступен, работаю без сводок: {error}")
+            else:
+                raise
+
+    # ---------- работа ----------
+
+    def tick(self, index: int) -> None:
+        """Одна итерация: забрать события, отправить новые."""
+        self.polls += 1
+
+        try:
+            events = self.github.fetch_events(
+                self.settings.github_events, self.settings.github_fetch_limit
+            )
+        except Exception as error:
+            # Ошибка GitHub не должна убивать процесс: панель перезапускает
+            # модуль, а на 5xx перезапуск ничего не исправит. Ждём следующий тик.
+            self.failed += 1
+            self.log(f"GitHub недоступен, пропускаю тик: {error}")
+            return
+
+        if self.settings.log_level == "debug":
+            self.log(f"debug: тик {index}, событий от GitHub: {len(events)}")
+
+        fresh: list[Issue] = []
+        for event in events:
+            if self.state.seen(event.fingerprint):
+                self.skipped += 1
+                continue
+            fresh.append(event)
+
+        # Первый опрос при пустой истории: запоминаем всё, что уже есть, но
+        # ничего не отправляем. Иначе модуль, только что добавленный в чат,
+        # вывалит туда тридцать старых issue. GITHUB_SEND_HISTORY=true
+        # отключает это поведение.
+        if not self.baselined and self.state.size == 0 and not self.settings.github_send_history:
+            self.baselined = True
+            for event in fresh:
+                self.state.mark(event.fingerprint)
+            self.state.save()
+            self.log(
+                f"первый запуск: {len(fresh)} событий приняты за историю и не отправлены "
+                "(GITHUB_SEND_HISTORY=true, чтобы отправлять и их)"
+            )
+            return
+        self.baselined = True
+
+        # GitHub отдаёт новые сверху, а чат читается сверху вниз — отправляем
+        # старые первыми, чтобы порядок в канале совпадал со временем.
+        fresh.reverse()
+
+        if not fresh:
+            if self.polls == 1 or index % 10 == 0:
+                self.log(f"новых событий нет (проверено {len(events)})")
+            self.state.save()
+            return
+
+        self.log(f"новых событий: {len(fresh)}")
+
+        for position, event in enumerate(fresh):
+            if position >= MAX_PER_TICK:
+                # Остаток не помечаем: он уйдёт следующим тиком, история не теряется.
+                self.log(f"остальные {len(fresh) - position} событий — следующим тиком")
+                break
+            self.handle(event)
+
+        self.state.save()
+
+    def handle(self, event: Issue) -> None:
+        """Обрабатывает одно событие: сводка, отправка, отметка."""
+        # Событие-комментарий без текста бесполезно: значит, комментарий
+        # удалили между запросами — тихо пропускаем.
+        if event.kind == "issue_comment" and not event.last_comment:
+            self.state.mark(event.fingerprint)
+            return
+
+        if event.kind in ("issue", "pull_request") and event.comments and not event.last_comment:
+            try:
+                author, text = self.github.fetch_last_comment(event)
+                event.last_comment_author = author
+                event.last_comment = text
+            except Exception as error:
+                # Комментарий — украшение сообщения, не повод не отправить его.
+                self.log(f"комментарий не получен для {event.heading}: {error}")
+
+        summary, advice = "", ""
+        try:
+            answer = self.ai.summarize(event)
+            summary, advice = parse_summary(answer)
+        except AIError as error:
+            self.ai_failures += 1
+            self.log(f"сводка не получена для {event.heading}: {error}")
+            if not self.settings.ai_fail_open:
+                # fail-closed: событие не отправляем и не помечаем — попробуем
+                # ещё раз следующим тиком, когда провайдер оживёт.
+                return
+            message = build_error_notice(event, str(error))
+        else:
+            message = build_message(event, summary, advice)
+
+        try:
+            parts = self.telegram.send_html(message)
+        except TelegramError as error:
+            self.failed += 1
+            # Не помечаем: событие останется новым и уйдёт в следующий раз.
+            self.log(f"отправка не удалась для {event.heading}: {error}")
+            return
+
+        self.state.mark(event.fingerprint)
+        self.sent += 1
+        self.log(f"отправлено: {event.heading} — {event.short_title[:60]} (частей: {parts})")
+
+    # ---------- итоги ----------
+
+    @property
+    def stats(self) -> dict:
+        """Состояние для финального лога и возможной отдачи наружу."""
+        return {
+            "polls": self.polls,
+            "sent": self.sent,
+            "skipped": self.skipped,
+            "failed": self.failed,
+            "ai_failures": self.ai_failures,
+            "state_entries": self.state.size,
+        }
+
+    def summary_line(self) -> str:
+        s = self.stats
+        return (
+            f"опросов: {s['polls']}, отправлено: {s['sent']}, "
+            f"пропущено как отправленные: {s['skipped']}, "
+            f"ошибок: {s['failed']}, без сводки: {s['ai_failures']}"
+        )

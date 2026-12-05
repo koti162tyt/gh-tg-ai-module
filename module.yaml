@@ -1,0 +1,104 @@
+# Манифест модуля. Раннер читает его после клонирования репозитория.
+#
+# Обязательные поля: entry (или main/script).
+# Всё остальное необязательно — имя и описание раннер возьмёт из названия
+# репозитория и README, если не задать здесь.
+
+name: "GitHub → Telegram с ИИ"
+description: "Следит за репозиторием GitHub и присылает в Telegram сводку каждого события, написанную провайдером нейросети."
+
+# Точка входа: файл, который раннер запускает отдельным процессом.
+entry: bot.py
+
+# Рабочий каталог относительно корня репозитория. По умолчанию — корень.
+# working_dir: "."
+
+# Требования к окружению. Раннер подставляет ${...} из своего окружения,
+# берёт default, а без обязательной переменной — не запускает модуль.
+env:
+  # ---------- обязательные ----------
+
+  TELEGRAM_BOT_TOKEN:
+    required: true
+    secret: true
+    description: "токен бота от @BotFather; нужен для getMe и отправки сообщений"
+
+  TELEGRAM_CHAT_ID:
+    required: true
+    description: "id канала или группы для уведомлений: -100… для канала, бот должен быть админом"
+
+  GITHUB_TOKEN:
+    required: true
+    secret: true
+    description: "personal access token с правом читать репозиторий (classic: repo, fine-grained: Issues/Pull requests read)"
+
+  GITHUB_REPO:
+    required: true
+    description: "репозиторий в виде owner/repo; ссылку https://github.com/owner/repo тоже принимает"
+
+  AI_API_KEY:
+    required: false
+    secret: true
+    description: "ключ провайдера нейросети; для локальной модели Ollama не нужен"
+
+  # ---------- провайдер нейросети ----------
+
+  AI_PROVIDER:
+    default: "openai"
+    description: "openai | deepseek | openrouter | ollama; для другого OpenAI-совместимого задай AI_BASE_URL"
+
+  AI_BASE_URL:
+    description: "адрес API провайдера; пусто — берётся из профиля AI_PROVIDER"
+
+  AI_MODEL:
+    default: "gpt-4o-mini"
+    description: "имя модели у провайдера (например, deepseek-chat, llama3.1)"
+
+  AI_TEMPERATURE:
+    default: "0.3"
+    description: "степень свободы модели: 0 — строго по факту, 1 — заметно вольнее"
+
+  AI_MAX_TOKENS:
+    default: "400"
+    description: "предел длины ответа модели в токенах"
+
+  AI_TIMEOUT:
+    default: "45"
+    description: "сколько секунд ждать ответа провайдера, прежде чем считать его недоступным"
+
+  AI_LANGUAGE:
+    default: "ru"
+    description: "язык сводки: ru, en или любой другой код, который понимает модель"
+
+  AI_FAIL_OPEN:
+    default: "true"
+    description: "true — при недоступном провайдере событие уходит в чат с пометкой; false — ждём и не отправляем"
+
+  # ---------- поведение модуля ----------
+
+  GITHUB_EVENTS:
+    default: "issues, issue_comment, pull_request, release"
+    description: "какие события слать; допустимы issues, issue_comment, pull_request, release, push"
+
+  GITHUB_SEND_HISTORY:
+    default: "false"
+    description: "false — при первом запуске старые события только запоминаются; true — отправляются"
+
+  GITHUB_FETCH_LIMIT:
+    default: "30"
+    description: "сколько последних событий запрашивать у GitHub за один опрос (1…100)"
+
+  POLL_SECONDS:
+    default: "60"
+    description: "интервал опроса GitHub в секундах (10…3600)"
+
+  LOG_LEVEL:
+    default: "info"
+    description: "уровень логирования: debug | info | warn"
+
+  # Пример подстановки из окружения панели: адреса API удобно держать
+  # в настройках панели, а не в репозитории — так модуль тестируется на
+  # локальных заглушках без правки кода.
+  GITHUB_API_URL:
+    value: "${GITHUB_API_URL}"
+    description: "адрес GitHub API; пусто — https://api.github.com"

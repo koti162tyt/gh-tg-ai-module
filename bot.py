@@ -1,0 +1,165 @@
+"""
+Точка входа модуля: GitHub → Telegram → провайдер нейросети.
+
+Каркас повторяет example-module/bot.py:
+  * пути считаются от файла, а не от текущего каталога;
+  * логи в stdout с flush=True — иначе панель не увидит их вовремя;
+  * остановка по сигналу завершается кодом 0, исключение — кодом 1;
+  * флаг --once прогоняет один тик и штатно выходит.
+
+Запуск под панелью-раннером:
+    python bot.py
+
+Автономно (для отладки):
+    python bot.py --once     # один опрос GitHub и выход
+    python bot.py --check    # только проверка трёх сервисов, без отправки
+"""
+
+from __future__ import annotations
+
+import os
+import signal
+import sys
+import time
+from pathlib import Path
+
+# Пути считаем от файла, а не от текущего каталога: панель запускает процесс
+# с cwd = корень репозитория, но полагаться на это не нужно.
+MODULE_ROOT = os.path.dirname(os.path.abspath(__file__))
+if MODULE_ROOT not in sys.path:
+    sys.path.insert(0, MODULE_ROOT)
+
+# Кириллица в логах не должна зависеть от кодовой страницы консоли панели.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
+
+# Коды выхода: панель различает штатную остановку и падение.
+EXIT_OK = 0
+EXIT_FAILED = 1
+
+# Уровни логирования по убыванию подробности.
+_LEVELS = {"debug": 0, "info": 1, "warn": 2}
+
+
+def log(message: str, level: str = "info") -> None:
+    """Единая точка логирования: stdout + flush, иначе панель не увидит сразу.
+
+    Уровень передаётся явно, потому что реальный порог известен только после
+    чтения настроек: до этого пишем всё, кроме debug.
+    """
+    threshold = _LEVELS.get(os.getenv("LOG_LEVEL", "info").lower(), 1)
+    if _LEVELS.get(level, 1) < threshold:
+        return
+    print(f"[gh-tg-ai] {message}", flush=True)
+
+
+class Shutdown:
+    """Флаг остановки и корректный перехват завершения.
+
+    Панель гасит модуль по-разному: на Unix приходит SIGTERM (ловим и
+    завершаемся штатно), на Windows terminate() убивает процесс сразу. Поэтому
+    состояние сохраняется после каждого тика, а не только при выходе.
+    """
+
+    def __init__(self) -> None:
+        self.requested = False
+        self.reason = ""
+
+    def install(self) -> None:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                signal.signal(sig, self._handle)
+            except (ValueError, OSError):
+                # На некоторых платформах сигнал недоступен — не критично.
+                pass
+
+    def _handle(self, signum, frame) -> None:
+        self.reason = f"сигнал {signum}"
+        log(f"получен {self.reason} — останавливаюсь", "warn")
+        self.requested = True
+
+    def sleep(self, seconds: float) -> None:
+        """Ждёт с проверкой флага: остановка срабатывает сразу, а не через минуту."""
+        waited = 0.0
+        step = 0.5
+        while waited < seconds and not self.requested:
+            time.sleep(min(step, seconds - waited))
+            waited += step
+
+
+def run(args: list[str]) -> int:
+    """Основной сценарий. Возвращает код выхода процесса."""
+    once = "--once" in args
+    check_only = "--check" in args
+
+    # Импорт внутри функции: без заданных переменных падение должно показывать
+    # понятное сообщение из core.config, а не traceback импорта.
+    from core.config import ConfigError, Settings
+    from core.github import GitHubError
+
+    try:
+        settings = Settings.from_env(Path(MODULE_ROOT))
+    except ConfigError as error:
+        log(f"ошибка настроек: {error}", "warn")
+        return EXIT_FAILED
+
+    log("старт модуля")
+    log(f"репозиторий {settings.github_repo}, интервал опроса {settings.poll_seconds:g} с")
+
+    settings.ensure_dirs()
+
+    # Worker импортируется после настроек: он читает их при создании.
+    from worker import Worker
+
+    try:
+        worker = Worker(settings)
+        worker.describe()
+        worker.preflight()
+
+        if check_only:
+            log("проверка окружения пройдена, выход по флагу --check")
+            return EXIT_OK
+
+        shutdown = Shutdown()
+        shutdown.install()
+
+        index = 0
+        while not shutdown.requested:
+            worker.tick(index)
+            index += 1
+
+            if once:
+                log("режим --once: один опрос, штатный выход")
+                break
+
+            shutdown.sleep(settings.poll_seconds)
+
+        log(f"остановлен штатно ({shutdown.reason or 'флаг --once'}) — {worker.summary_line()}")
+        return EXIT_OK
+
+    except GitHubError as error:
+        log(f"GitHub: {error}", "warn")
+        return EXIT_FAILED
+
+    except KeyboardInterrupt:
+        log("прервано с клавиатуры — штатная остановка", "warn")
+        return EXIT_OK
+
+    except Exception as error:
+        # Подробности в лог панели: без traceback причина не видна.
+        import traceback
+
+        log(f"фатальная ошибка: {type(error).__name__}: {error}", "warn")
+        traceback.print_exc()
+        return EXIT_FAILED
+
+
+def main() -> int:
+    return run(sys.argv[1:])
+
+
+if __name__ == "__main__":
+    sys.exit(main())
