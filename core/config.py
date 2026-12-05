@@ -106,7 +106,7 @@ def _flag(name: str, default: bool) -> bool:
     raise ConfigError(f"{name} должна быть true или false, получено {raw!r}")
 
 
-def _repo(raw: str) -> str:
+def _repo(raw: str, name: str = "GITHUB_REPO") -> str:
     """Приводит ссылку на репозиторий к виду owner/repo.
 
     Панель — место, где люди вставляют ссылку целиком. Принимаем и её, и
@@ -123,10 +123,57 @@ def _repo(raw: str) -> str:
     parts = value.split("/")
     if len(parts) != 2 or not all(part.strip() for part in parts):
         raise ConfigError(
-            f"GITHUB_REPO должна быть в виде owner/repo (например, octocat/hello-world), "
+            f"{name} должна быть списком owner/repo (например, octocat/hello-world), "
             f"получено {raw!r}"
         )
     return "/".join(part.strip() for part in parts)
+
+
+def _repos(raw: str, name: str = "GITHUB_REPOS") -> tuple[str, ...]:
+    """Разбирает список репозиториев: запятые, точка с запятой или переводы строк.
+
+    Дубликаты схлопываются с сохранением порядка: один и тот же репозиторий,
+    вписанный дважды, иначе опрашивался бы дважды за тик.
+    """
+    chunks: list[str] = []
+    for line in raw.replace(";", ",").replace("\r", "\n").split("\n"):
+        for chunk in line.split(","):
+            if chunk.strip():
+                chunks.append(chunk.strip())
+
+    repos: list[str] = []
+    for chunk in chunks:
+        repo = _repo(chunk, name)
+        if repo not in repos:
+            repos.append(repo)
+    return tuple(repos)
+
+
+def _github_repos() -> tuple[str, ...]:
+    """Собирает список репозиториев, уважая старую одиночную переменную.
+
+    GITHUB_REPOS — новый список. GITHUB_REPO (единственное число) остаётся
+    ради уже настроенных установок: он работает как список из одного. Если
+    заданы обе, побеждает новый список, а старый игнорируется молча — иначе
+    нельзя было бы перейти на новый формат, не удалив старую переменную.
+    """
+    listed = _text("GITHUB_REPOS")
+    if listed:
+        repos = _repos(listed)
+        if not repos:
+            raise ConfigError(
+                "GITHUB_REPOS задана, но в ней нет ни одного репозитория вида owner/repo"
+            )
+        return repos
+
+    single = _text("GITHUB_REPO")
+    if single:
+        return (_repo(single),)
+
+    raise ConfigError(
+        "не задана переменная GITHUB_REPO — репозиторий в виде owner/repo. "
+        "Для нескольких репозиториев используй GITHUB_REPOS (список через запятую)"
+    )
 
 
 def _events(raw: str) -> tuple[str, ...]:
@@ -177,7 +224,7 @@ class Settings:
 
     # GitHub
     github_token: str
-    github_repo: str
+    github_repos: tuple[str, ...]
     github_api_url: str
     github_events: tuple[str, ...]
     github_send_history: bool
@@ -222,7 +269,7 @@ class Settings:
             "TELEGRAM_CHAT_ID", "id канала или группы, куда слать уведомления (например, -1001234567890)"
         )
         github_token = _required("GITHUB_TOKEN", "personal access token с доступом к репозиторию")
-        github_repo = _repo(_required("GITHUB_REPO", "репозиторий в виде owner/repo"))
+        github_repos = _github_repos()
 
         # Для локальной модели ключ не нужен: сервер принимает запросы без него.
         ai_key = _text("AI_API_KEY")
@@ -247,7 +294,7 @@ class Settings:
             telegram_chat_id=telegram_chat_id,
             telegram_api_url=(_text("TELEGRAM_API_URL") or "https://api.telegram.org").rstrip("/"),
             github_token=github_token,
-            github_repo=github_repo,
+            github_repos=github_repos,
             github_api_url=(_text("GITHUB_API_URL") or "https://api.github.com").rstrip("/"),
             github_events=_events(_text("GITHUB_EVENTS") or DEFAULT_EVENTS),
             github_send_history=_flag("GITHUB_SEND_HISTORY", False),
@@ -274,7 +321,7 @@ class Settings:
     def masked(self) -> list[tuple[str, str]]:
         """Пары «настройка → значение» для стартового лога, без секретов."""
         return [
-            ("репозиторий", self.github_repo),
+            ("репозитории", ", ".join(self.github_repos)),
             ("события", ", ".join(self.github_events)),
             ("чат", self.telegram_chat_id),
             ("провайдер", self.ai_provider),

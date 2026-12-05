@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
@@ -29,6 +30,223 @@ MAX_COMMITS_SHOWN = 5
 
 class GitHubError(RuntimeError):
     """GitHub вернул ошибку, которую не исправить повтором."""
+
+
+class ForbiddenGitHubCall(GitHubError):
+    """Запрос отклонён кодом до отправки: так решено владельцем."""
+
+
+# ------------------------------------------------------------------
+# Запрет административных вызовов (Р-4, Р-10)
+# ------------------------------------------------------------------
+#
+# Важный факт, ради которого написан этот код. В GitHub создание репозитория
+# (POST /user/repos) и изменение настроек репозитория (PATCH /repos/{owner}/{repo})
+# требуют ОДНОГО И ТОГО ЖЕ права — Administration: write. Разделить их на
+# уровне токена невозможно: тот, кто может создать репозиторий, технически
+# может поменять доступ, вебхуки и секреты любого своего репозитория.
+#
+# Значит запрет Р-4 держится только кодом. Он должен быть один шов, через
+# который уходят все запросы, и проверка пары «метод + путь» в нём. Отказ
+# происходит ДО сети — запрещённый запрос не покидает процесс.
+#
+# ПОЧЕМУ БЕЛЫЙ СПИСОК, А НЕ ЧЁРНЫЙ. Чёрный список по префиксам всегда
+# отстаёт от API: GitHub добавляет подпуть — и он автоматически разрешён,
+# потому что о нём никто не вспомнил. Так и получилось в первой версии:
+# `POST /repos/{o}/{r}/transfer` (перенос репозитория ДРУГОМУ владельцу),
+# `PUT /topics`, `POST /pages`, `DELETE /tags` проходили насквозь, а
+# `PATCH /repos/{o}/{r}/` проходил из-за `$` в регэкспе при том, что GitHub
+# нормализует трейлинг-слеш и такой запрос принимает.
+#
+# Поэтому здесь наоборот: перечислено только то, что модулю действительно
+# нужно, а ВСЁ остальное отклоняется по умолчанию. Новый подпуть API
+# запрещён сам собой — без того чтобы кто-то вспомнил внести его в список.
+
+# Нормализация пути: убираем query, схлопываем повторы слешей и трейлинг-слеш.
+# Без этого `PATCH /repos/o/r/` не совпадал с шаблоном для `PATCH /repos/o/r`,
+# хотя для GitHub это один и тот же вызов.
+
+# Разрешённые вызовы: (метод, шаблон пути). Метод перечисляется явно у каждого
+# шаблона — «*» здесь был бы дырой: он разрешил бы DELETE там, где задуман GET.
+ALLOWED_CALLS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (verb, re.compile(pattern))
+    for verb, pattern in (
+        # ---------- проверка токена и репозиториев ----------
+        ("GET", r"^/user$"),
+        # Автообнаружение (Р-9) и создание репозитория (Р-10, единственный
+        # административный вызов, который владелец разрешил).
+        ("GET", r"^/user/repos$"),
+        ("POST", r"^/user/repos$"),
+        # Проверка доступа к конкретному репозиторию (verify).
+        ("GET", r"^/repos/[^/]+/[^/]+$"),
+
+        # ---------- чтение: issues и комментарии ----------
+        ("GET", r"^/repos/[^/]+/[^/]+/issues$"),
+        ("GET", r"^/repos/[^/]+/[^/]+/issues/[^/]+$"),
+        ("GET", r"^/repos/[^/]+/[^/]+/issues/[^/]+/comments$"),
+        ("GET", r"^/repos/[^/]+/[^/]+/issues/comments/[^/]+$"),
+        # Комментирование issues и PR — разрешено Р-3.
+        ("POST", r"^/repos/[^/]+/[^/]+/issues/[^/]+/comments$"),
+
+        # ---------- чтение и запись: pull requests ----------
+        ("GET", r"^/repos/[^/]+/[^/]+/pulls$"),
+        ("GET", r"^/repos/[^/]+/[^/]+/pulls/[^/]+$"),
+        ("GET", r"^/repos/[^/]+/[^/]+/pulls/[^/]+/files$"),
+        ("GET", r"^/repos/[^/]+/[^/]+/pulls/[^/]+/merge$"),
+        # Создание PR и обновление своих PR — разрешено Р-3.
+        ("POST", r"^/repos/[^/]+/[^/]+/pulls$"),
+        ("PATCH", r"^/repos/[^/]+/[^/]+/pulls/[^/]+$"),
+        # Мердж — разрешён Р-3, но только после зелёного CI (Р-5).
+        ("PUT", r"^/repos/[^/]+/[^/]+/pulls/[^/]+/merge$"),
+
+        # ---------- чтение: коммиты, ветки, релизы, метки ----------
+        ("GET", r"^/repos/[^/]+/[^/]+/commits$"),
+        ("GET", r"^/repos/[^/]+/[^/]+/commits/[^/]+$"),
+        ("GET", r"^/repos/[^/]+/[^/]+/branches$"),
+        ("GET", r"^/repos/[^/]+/[^/]+/branches/[^/]+$"),
+        ("GET", r"^/repos/[^/]+/[^/]+/tags$"),
+        ("GET", r"^/repos/[^/]+/[^/]+/labels$"),
+        ("GET", r"^/repos/[^/]+/[^/]+/releases$"),
+        ("GET", r"^/repos/[^/]+/[^/]+/releases/[^/]+$"),
+        # Создание релиза нужно: ИИ публикует версию. Это не настройка
+        # репозитория, поэтому POST разрешён. DELETE/PATCH релиза — нет:
+        # удаление релиза ломает ссылки на версии, и владелец его не разрешал.
+        ("POST", r"^/repos/[^/]+/[^/]+/releases$"),
+
+        # ---------- результат CI (Р-5): мердж только после зелёных проверок ----------
+        ("GET", r"^/repos/[^/]+/[^/]+/commits/[^/]+/check-runs$"),
+        ("GET", r"^/repos/[^/]+/[^/]+/commits/[^/]+/status$"),
+        ("GET", r"^/repos/[^/]+/[^/]+/check-runs/[^/]+$"),
+        ("GET", r"^/repos/[^/]+/[^/]+/check-suites/[^/]+$"),
+
+        # ---------- чтение и запись: содержимое репозитория ----------
+        ("GET", r"^/repos/[^/]+/[^/]+/contents(/.*)?$"),
+        # Запись файла (коммит от имени ИИ) — разрешено Р-2/Р-3.
+        ("PUT", r"^/repos/[^/]+/[^/]+/contents/.*$"),
+
+        # ---------- чтение и запись: низкоуровневый git ----------
+        ("GET", r"^/repos/[^/]+/[^/]+/git/refs.*$"),
+        ("GET", r"^/repos/[^/]+/[^/]+/git/commits/[^/]+$"),
+        ("GET", r"^/repos/[^/]+/[^/]+/git/trees/[^/]+$"),
+        ("GET", r"^/repos/[^/]+/[^/]+/git/blobs/[^/]+$"),
+        # Создание ветки и коммита — разрешено Р-3.
+        ("POST", r"^/repos/[^/]+/[^/]+/git/refs$"),
+        ("POST", r"^/repos/[^/]+/[^/]+/git/commits$"),
+        ("POST", r"^/repos/[^/]+/[^/]+/git/trees$"),
+        ("POST", r"^/repos/[^/]+/[^/]+/git/blobs$"),
+        # Обновление ветки (force-push) и её удаление: Р-4 прямо оговаривает,
+        # что удаление веток и force-push владелец НЕ запретил — это остаётся
+        # на усмотрение ИИ. Имя ссылки содержит слеши (heads/ai/feature),
+        # поэтому `.+`, а не `[^/]+`.
+        ("PATCH", r"^/repos/[^/]+/[^/]+/git/refs/.+$"),
+        ("DELETE", r"^/repos/[^/]+/[^/]+/git/refs/.+$"),
+    )
+)
+
+# Явные причины для самых опасных вызовов. Проверяются ДО белого списка,
+# чтобы отказ называл настоящую причину, а не общее «нет в белом списке».
+IRREVERSIBLE_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
+    # Перенос репозитория другому владельцу: необратимая смена владения.
+    # Это хуже «изменения настроек» (Р-4): репозиторий целиком выходит
+    # из-под вашего контроля, а прежний владелец теряет доступ.
+    ("POST", re.compile(r"^/repos/[^/]+/[^/]+/transfer$"),
+     "перенос репозитория другому владельцу — необратимая смена владения"),
+    # Импорт создаёт содержимое помимо нашего контроля и запускает
+    # асинхронный процесс, который нельзя отменить из чата.
+    ("PUT", re.compile(r"^/repos/[^/]+/[^/]+/import$"), "импорт в репозиторий"),
+    ("DELETE", re.compile(r"^/repos/[^/]+/[^/]+/import$"), "отмена и удаление импорта"),
+    # Форк создаёт репозиторий под другим владельцем — вне модели Р-9.
+    ("POST", re.compile(r"^/repos/[^/]+/[^/]+/forks$"), "создание форка"),
+    # Слияние upstream в форк меняет ветки в обход обычного мерджа PR.
+    ("POST", re.compile(r"^/repos/[^/]+/[^/]+/merge-upstream$"),
+     "слияние upstream в форк в обход мерджа PR"),
+    # Топики — метаданные репозитория, то есть настройки.
+    ("PUT", re.compile(r"^/repos/[^/]+/[^/]+/topics$"), "изменение тем репозитория"),
+    # Pages публикует сайт наружу — видимая снаружи смена состояния.
+    ("POST", re.compile(r"^/repos/[^/]+/[^/]+/pages$"), "включение GitHub Pages"),
+    ("PUT", re.compile(r"^/repos/[^/]+/[^/]+/pages$"), "изменение GitHub Pages"),
+    ("DELETE", re.compile(r"^/repos/[^/]+/[^/]+/pages$"), "выключение GitHub Pages"),
+    # Теги — часть релизов: на них ссылаются в release notes и в issue.
+    # Удаление ветки Р-4 не запрещает, но тег удаляется вместе с публичной
+    # ссылкой на версию, поэтому здесь запрет.
+    ("DELETE", re.compile(r"^/repos/[^/]+/[^/]+/tags/.+$"), "удаление тега версии"),
+    # Удаление самого репозитория.
+    ("DELETE", re.compile(r"^/repos/[^/]+/[^/]+$"), "удаление репозитория"),
+    # Изменение настроек репозитория.
+    ("PATCH", re.compile(r"^/repos/[^/]+/[^/]+$"), "изменение настроек репозитория"),
+    # Секреты, переменные, вебхуки, коллабораторы, Actions — настройки.
+    ("*", re.compile(r"^/repos/[^/]+/[^/]+/(actions|hooks|collaborators|invitations)"),
+     "настройки доступа и автоматизации репозитория"),
+    ("*", re.compile(r"^/repos/[^/]+/[^/]+/branches/[^/]+/protection"), "защита ветки"),
+    ("*", re.compile(r"^/user/(keys|gpg_keys|emails)"), "настройки пользователя"),
+    ("*", re.compile(r"^/orgs/"), "настройки организации"),
+    ("*", re.compile(r"^/(installations|app/)"), "настройки GitHub App"),
+)
+
+
+def _normalize_path(path: str) -> str:
+    """Приводит путь к каноническому виду перед проверкой.
+
+    Query и фрагмент отбрасываются, повторы слешей и трейлинг-слеш убираются:
+    GitHub принимает `/repos/o/r/` как `/repos/o/r`, поэтому проверять надо
+    нормализованный вид, иначе обход через лишний слеш проходит насквозь.
+
+    Сегменты `.` и `..` отклоняются: GitHub нормализует их сам, и такой путь
+    мог бы увести проверку на другой ресурс.
+    """
+    raw = (path or "").split("?", 1)[0].split("#", 1)[0]
+    segments: list[str] = []
+    for segment in raw.split("/"):
+        if segment in ("", "."):
+            continue
+        if segment == "..":
+            raise ForbiddenGitHubCall(
+                "путь с сегментом '..' отклонён: GitHub нормализует его сам, "
+                "и проверка путей разошлась бы с тем, что выполнит сервер"
+            )
+        segments.append(segment)
+    return "/" + "/".join(segments) if segments else "/"
+
+
+def check_allowed(method: str, path: str) -> None:
+    """Проверяет пару «метод + путь» и падает, если вызов не разрешён.
+
+    Вызывается из единственного шва GitHubClient._request, поэтому новый
+    метод клиента не может обойти её по забывчивости.
+
+    Логика — белый список: разрешено только перечисленное в ALLOWED_CALLS,
+    всё остальное отклоняется. Поэтому новый подпуть GitHub API запрещён
+    по умолчанию, а не «пока о нём не вспомнили».
+
+    Raises:
+        ForbiddenGitHubCall: если вызов запрещён решением Р-4/Р-10.
+    """
+    verb = (method or "").upper()
+    target = _normalize_path(path or "")
+
+    # Сначала — самые опасные вызовы: у них своя, точная причина отказа.
+    for pattern_method, pattern, reason in IRREVERSIBLE_PATTERNS:
+        if pattern_method != "*" and pattern_method != verb:
+            continue
+        if pattern.search(target):
+            raise ForbiddenGitHubCall(
+                f"{verb} {target} запрещён: {reason}. "
+                "Р-4 запрещает менять настройки репозитория и удалять его; "
+                "перенос владения хуже — репозиторий выходит из-под контроля"
+            )
+
+    # Затем — белый список. Не найдено ни одного совпадения — отказ.
+    for allowed_method, pattern in ALLOWED_CALLS:
+        if allowed_method == verb and pattern.search(target):
+            return
+
+    raise ForbiddenGitHubCall(
+        f"{verb} {target} запрещён: вызова нет в белом списке. "
+        "Модулю разрешено читать issues/PR/коммиты/релизы/статус CI, "
+        "писать ветки, коммиты, PR, комментарии и мердж, создавать релиз "
+        "и репозиторий. Всё остальное отклоняется до сети (Р-4, Р-10); "
+        "если вызов действительно нужен — его вносят в ALLOWED_CALLS явно"
+    )
 
 
 @dataclass
@@ -91,11 +309,15 @@ def _iso_now() -> str:
 
 
 class GitHubClient:
-    """Тонкая обёртка над нужными эндпоинтами GitHub."""
+    """Тонкая обёртка над нужными эндпоинтами GitHub.
 
-    def __init__(self, token: str, repo: str, api_url: str = "https://api.github.com") -> None:
+    Репозиторий больше не хранится в клиенте: модуль обслуживает несколько
+    репозиториев, и каждый метод получает нужный явно. Один клиент — один
+    токен и один адрес API, репозиториев — сколько угодно.
+    """
+
+    def __init__(self, token: str, api_url: str = "https://api.github.com") -> None:
         self.token = token
-        self.repo = repo
         self.api_url = api_url.rstrip("/")
 
     # ---------- транспорт ----------
@@ -107,18 +329,36 @@ class GitHubClient:
             "X-GitHub-Api-Version": "2022-11-28",
         }
 
-    def _get(self, path: str, params: dict | None = None):
+    def _request(self, method: str, path: str, *, params: dict | None = None,
+                 payload: object | None = None):
+        """Единственный шов, через который уходят все запросы к GitHub.
+
+        Перед отправкой проверяется пара «метод + путь». Сделано именно здесь,
+        а не в вызывающих методах: новый метод не сможет обойти проверку,
+        забыв её вызвать.
+        """
+        check_allowed(method, path)
         return request_json(
-            "GET", f"{self.api_url}{path}", headers=self._headers(), params=params
+            method,
+            f"{self.api_url}{path}",
+            headers=self._headers(),
+            params=params,
+            payload=payload,
         )
+
+    def _get(self, path: str, params: dict | None = None):
+        return self._request("GET", path, params=params)
 
     # ---------- проверки ----------
 
-    def verify(self) -> str:
-        """Проверяет токен и доступ к репозиторию. Возвращает логин владельца.
+    def verify(self, repos: tuple[str, ...] = ()) -> str:
+        """Проверяет токен и доступ к репозиториям. Возвращает логин владельца.
 
         Отдельный вызов нужен, чтобы падать на старте с понятным текстом, а не
         на первой же отправке в Telegram после пустого опроса.
+
+        Проверяются ВСЕ репозитории из списка: лучше узнать про недоступный
+        репозиторий на старте, чем тихо получать по нему одни 404.
         """
         try:
             user = self._get("/user")
@@ -130,17 +370,83 @@ class GitHubClient:
                 ) from error
             raise
 
-        repo = self._get(f"/repos/{self.repo}")
-        if repo.get("full_name", self.repo).lower() != self.repo.lower():
-            raise GitHubError(
-                f"репозиторий {self.repo} не найден или недоступен этому токену"
-            )
-        self.repo = repo["full_name"]
+        for repo in repos:
+            try:
+                data = self._get(f"/repos/{repo}")
+            except HttpError as error:
+                if error.status == 404:
+                    raise GitHubError(
+                        f"репозиторий {repo} не найден или недоступен этому токену"
+                    ) from error
+                raise
+            full_name = str(data.get("full_name") or repo)
+            if full_name.lower() != repo.lower():
+                raise GitHubError(
+                    f"репозиторий {repo} отвечает другим именем ({full_name}) — "
+                    "проверь написание в GITHUB_REPOS"
+                )
+
         return str(user.get("login") or "")
+
+    # ---------- репозитории (Р-9) ----------
+
+    def list_repos(self, affiliation: str = "owner", limit: int = 100) -> list[str]:
+        """Возвращает доступные токену репозитории в виде owner/name.
+
+        Это автообнаружение (Р-9): не нужно вручную перечислять всё, к чему
+        есть доступ. affiliation=owner — свои репозитории; допустимы также
+        collaborator, organization_member и их комбинации через запятую.
+        """
+        rows = self._get(
+            "/user/repos",
+            {"affiliation": affiliation, "per_page": min(limit, 100), "sort": "updated"},
+        )
+        if not isinstance(rows, list):
+            return []
+
+        found: list[str] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            name = row.get("full_name")
+            if isinstance(name, str) and name and name not in found:
+                found.append(name)
+        return found
+
+    def create_repo(self, name: str, private: bool = True, description: str = "") -> str:
+        """Создаёт репозиторий и возвращает его owner/name.
+
+        ЕДИНСТВЕННЫЙ разрешённый административный вызов (Р-10). Права
+        Administration: write хватило бы и на смену настроек любого своего
+        репозитория, поэтому остальные административные вызовы отклоняются
+        в check_allowed ещё до сети.
+        """
+        if not name or not name.strip():
+            raise GitHubError("create_repo: имя репозитория не может быть пустым")
+
+        payload: dict[str, object] = {
+            "name": name.strip(),
+            "private": bool(private),
+            # auto_init создаёт README: без него репозиторий пуст и в него
+            # нельзя сразу открыть PR — нечего сравнивать с базовой ветвью.
+            "auto_init": True,
+        }
+        if description:
+            payload["description"] = description
+
+        data = self._request("POST", "/user/repos", payload=payload)
+        if not isinstance(data, dict):
+            raise GitHubError(
+                f"create_repo: неожиданный ответ GitHub ({type(data).__name__})"
+            )
+        full_name = data.get("full_name")
+        if not isinstance(full_name, str) or not full_name:
+            raise GitHubError(f"create_repo: GitHub не вернул full_name для {name!r}")
+        return full_name
 
     # ---------- выборка ----------
 
-    def fetch_events(self, events: tuple[str, ...], limit: int = 30) -> list[Issue]:
+    def fetch_events(self, repo: str, events: tuple[str, ...], limit: int = 30) -> list[Issue]:
         """Собирает события всех включённых типов за один опрос.
 
         Порядок в списке — от новых к старым: если за тик накопилось много
@@ -150,21 +456,21 @@ class GitHubClient:
         items: list[Issue] = []
 
         if {"issues", "issue_comment", "pull_request"} & set(events):
-            items.extend(self._fetch_issues(limit))
+            items.extend(self._fetch_issues(repo, limit))
 
         if "release" in events:
-            items.extend(self._fetch_releases(min(limit, 10)))
+            items.extend(self._fetch_releases(repo, min(limit, 10)))
 
         if "push" in events:
-            items.extend(self._fetch_commits(min(limit, 10)))
+            items.extend(self._fetch_commits(repo, min(limit, 10)))
 
         # Свежие сверху; событие без даты уйдёт в конец.
         items.sort(key=lambda item: item.updated_at or _iso_now(), reverse=True)
         return items
 
-    def _fetch_issues(self, limit: int) -> list[Issue]:
+    def _fetch_issues(self, repo: str, limit: int) -> list[Issue]:
         rows = self._get(
-            f"/repos/{self.repo}/issues",
+            f"/repos/{repo}/issues",
             {
                 "state": "all",
                 "sort": "updated",
@@ -174,9 +480,9 @@ class GitHubClient:
         )
         if not isinstance(rows, list):
             return []
-        return [self._issue_from_api(row) for row in rows if isinstance(row, dict)]
+        return [self._issue_from_api(repo, row) for row in rows if isinstance(row, dict)]
 
-    def _issue_from_api(self, row: dict) -> Issue:
+    def _issue_from_api(self, repo: str, row: dict) -> Issue:
         """Приводит ответ /issues к Issue; поля необязательные — с умолчаниями."""
         pull = row.get("pull_request") or {}
         kind = "pull_request" if pull else "issue"
@@ -191,7 +497,7 @@ class GitHubClient:
 
         return Issue(
             kind=kind,
-            repo=self.repo,
+            repo=repo,
             number=row.get("number"),
             title=str(row.get("title") or "(без заголовка)"),
             url=str(row.get("html_url") or ""),
@@ -205,7 +511,7 @@ class GitHubClient:
             created_at=str(row.get("created_at") or ""),
         )
 
-    def fetch_last_comment(self, issue: Issue) -> tuple[str, str]:
+    def fetch_last_comment(self, repo: str, issue: Issue) -> tuple[str, str]:
         """Последний комментарий issue/PR как (автор, текст).
 
         Вызывается только когда комментарии уже есть: лишний запрос на каждый
@@ -213,7 +519,7 @@ class GitHubClient:
         последнюю страницу по 100 записей.
         """
         rows = self._get(
-            f"/repos/{self.repo}/issues/{issue.number}/comments",
+            f"/repos/{repo}/issues/{issue.number}/comments",
             {"per_page": 100},
         )
         if not isinstance(rows, list) or not rows:
@@ -222,8 +528,8 @@ class GitHubClient:
         author = str(((last.get("user") or {}).get("login")) or "unknown")
         return author, _short(str(last.get("body") or ""), 1500)
 
-    def _fetch_releases(self, limit: int) -> list[Issue]:
-        rows = self._get(f"/repos/{self.repo}/releases", {"per_page": limit})
+    def _fetch_releases(self, repo: str, limit: int) -> list[Issue]:
+        rows = self._get(f"/repos/{repo}/releases", {"per_page": limit})
         if not isinstance(rows, list):
             return []
 
@@ -234,7 +540,7 @@ class GitHubClient:
             result.append(
                 Issue(
                     kind="release",
-                    repo=self.repo,
+                    repo=repo,
                     number=None,
                     title=str(row.get("name") or row.get("tag_name") or "release"),
                     url=str(row.get("html_url") or ""),
@@ -247,13 +553,13 @@ class GitHubClient:
             )
         return result
 
-    def _fetch_commits(self, limit: int) -> list[Issue]:
+    def _fetch_commits(self, repo: str, limit: int) -> list[Issue]:
         """Событие push сводим к одному сообщению на коммит.
 
         Так лента не разрастается при force-push на 50 коммитов, но каждый
         коммит остаётся отдельной строкой в истории.
         """
-        rows = self._get(f"/repos/{self.repo}/commits", {"per_page": min(limit, MAX_COMMITS_SHOWN)})
+        rows = self._get(f"/repos/{repo}/commits", {"per_page": min(limit, MAX_COMMITS_SHOWN)})
         if not isinstance(rows, list):
             return []
 
@@ -268,7 +574,7 @@ class GitHubClient:
             result.append(
                 Issue(
                     kind="commit",
-                    repo=self.repo,
+                    repo=repo,
                     number=None,
                     title=_short(head, 140),
                     url=str(row.get("html_url") or ""),

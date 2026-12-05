@@ -77,6 +77,10 @@ class Handler(BaseHTTPRequestHandler):
     sent_messages: list[dict] = []
     ai_requests: list[dict] = []
     ai_should_fail = False
+    # Запросы, дошедшие до заглушки: по ним видно, что защита реально
+    # остановила запрещённый вызов ДО сети, а не просто вернула ошибку.
+    request_log: list[tuple[str, str]] = []
+    created_repos: list[dict] = []
 
     # ---------- служебное ----------
 
@@ -104,13 +108,43 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         path = self.path.split("?")[0]
+        Handler.request_log.append(("GET", path))
 
         if path == "/user":
             return self._json({"login": "octocat"})
+        if path == "/user/repos":
+            # Автообнаружение (Р-9): заглушка отдаёт два доступных репозитория.
+            return self._json(
+                [
+                    {"full_name": "owner/repo", "private": True},
+                    {"full_name": "owner/second", "private": True},
+                ]
+            )
         if path == "/repos/owner/repo":
             return self._json({"full_name": "owner/repo"})
+        if path == "/repos/owner/second":
+            return self._json({"full_name": "owner/second"})
         if path == "/repos/owner/repo/issues":
             return self._json(ISSUES)
+        if path == "/repos/owner/second/issues":
+            # Второй репозиторий: своё событие, чтобы проверить обход обоих.
+            return self._json(
+                [
+                    {
+                        "number": 1,
+                        "title": "Заявка во втором репозитории",
+                        "body": "текст второго репозитория",
+                        "html_url": "https://github.com/owner/second/issues/1",
+                        "user": {"login": "erin"},
+                        "state": "open",
+                        "labels": [],
+                        "comments": 0,
+                        "updated_at": "2026-12-05T14:00:00Z",
+                        "created_at": "2026-12-05T14:00:00Z",
+                        "pull_request": None,
+                    }
+                ]
+            )
         if path == "/repos/owner/repo/issues/2/comments":
             return self._json(
                 [
@@ -120,14 +154,28 @@ class Handler(BaseHTTPRequestHandler):
             )
         if path == "/repos/owner/repo/releases":
             return self._json([])
+        if path == "/repos/owner/second/releases":
+            return self._json([])
         if path == "/repos/owner/repo/commits":
+            return self._json([])
+        if path == "/repos/owner/second/commits":
             return self._json([])
 
         return self._json({"message": "not found"}, 404)
 
     def do_POST(self) -> None:
         path = self.path.split("?")[0]
+        Handler.request_log.append(("POST", path))
         payload = self._body()
+
+        # Создание репозитория (Р-10): единственный разрешённый admin-вызов.
+        if path == "/user/repos":
+            Handler.created_repos.append(payload)
+            name = str(payload.get("name") or "created")
+            return self._json(
+                {"full_name": f"octocat/{name}", "name": name},
+                201,
+            )
 
         if path == "/chat/completions":
             Handler.ai_requests.append(payload)
@@ -320,7 +368,11 @@ def test_end_to_end(base_url: str, state_dir: Path) -> None:
 
     print("\n[8] настройки из окружения")
     settings = Settings.from_env(state_dir)
-    check("репозиторий прочитан", settings.github_repo == "owner/repo", settings.github_repo)
+    check(
+        "репозиторий прочитан",
+        settings.github_repos == ("owner/repo",),
+        str(settings.github_repos),
+    )
     check("события прочитаны", "release" in settings.github_events)
     check("провайдер применён", settings.ai_provider == "deepseek", settings.ai_provider)
     check("модель из профиля провайдера", settings.ai_model == "deepseek-chat", settings.ai_model)
@@ -858,6 +910,367 @@ def test_bot_log_levels() -> None:
             os.environ["LOG_LEVEL"] = saved
 
 
+def test_multi_repo(base_url: str, state_dir: Path) -> None:
+    """Мультирепо (Р-9) и запрет административных вызовов (Р-10).
+
+    Главная проверка здесь — что запрещённый запрос НЕ ДОШЁЛ до заглушки.
+    Возвращённая ошибка сама по себе ничего не доказывает: обработчик мог
+    отправить запрос в сеть, получить 404 и потом вернуть ошибку. Именно
+    отсутствие записи в журнале заглушки доказывает, что защита сработала
+    до сети.
+    """
+    from core.config import Settings, _github_repos, _repos
+    from core.github import (
+        ForbiddenGitHubCall,
+        GitHubClient,
+        check_allowed,
+    )
+    from worker import Worker
+
+    print("\n[24] мультирепо и запрет административных вызовов")
+
+    # ---------- разбор списка ----------
+    check(
+        "список через запятую",
+        _repos("owner/a, owner/b") == ("owner/a", "owner/b"),
+        str(_repos("owner/a, owner/b")),
+    )
+    check(
+        "список через перевод строки",
+        _repos("owner/a\nowner/b") == ("owner/a", "owner/b"),
+        str(_repos("owner/a\nowner/b")),
+    )
+    check(
+        "ссылки https приводятся в списке",
+        _repos("https://github.com/owner/a, git@github.com:owner/b.git")
+        == ("owner/a", "owner/b"),
+        str(_repos("https://github.com/owner/a, git@github.com:owner/b.git")),
+    )
+    check(
+        "дубликаты в списке схлопываются",
+        _repos("owner/a, owner/a") == ("owner/a",),
+        str(_repos("owner/a, owner/a")),
+    )
+
+    # ---------- обратная совместимость ----------
+    saved_repos = os.environ.pop("GITHUB_REPOS", None)
+    saved_single = os.environ.get("GITHUB_REPO")
+    try:
+        os.environ["GITHUB_REPO"] = "owner/repo"
+        check(
+            "старый GITHUB_REPO работает как список из одного",
+            _github_repos() == ("owner/repo",),
+            str(_github_repos()),
+        )
+        # Обе заданы: побеждает новый список.
+        os.environ["GITHUB_REPOS"] = "owner/a, owner/b"
+        check(
+            "GITHUB_REPOS важнее устаревшего GITHUB_REPO",
+            _github_repos() == ("owner/a", "owner/b"),
+            str(_github_repos()),
+        )
+        os.environ.pop("GITHUB_REPOS")
+        os.environ.pop("GITHUB_REPO")
+        try:
+            _github_repos()
+        except Exception as error:
+            check(
+                "без обеих переменных ошибка называет GITHUB_REPO",
+                "GITHUB_REPO" in str(error),
+                str(error)[:120],
+            )
+        else:
+            check("без обеих переменных ошибка называет GITHUB_REPO", False, "исключения не было")
+    finally:
+        if saved_repos is None:
+            os.environ.pop("GITHUB_REPOS", None)
+        else:
+            os.environ["GITHUB_REPOS"] = saved_repos
+        if saved_single is None:
+            os.environ.pop("GITHUB_REPO", None)
+        else:
+            os.environ["GITHUB_REPO"] = saved_single
+
+    # ---------- запрет административных вызовов ----------
+    admin_allowed = [
+        ("POST", "/user/repos"),
+    ]
+    for method, path in admin_allowed:
+        try:
+            check_allowed(method, path)
+        except ForbiddenGitHubCall as error:
+            check(f"разрешён {method} {path}", False, str(error)[:100])
+        else:
+            check(f"разрешён {method} {path}", True)
+
+    admin_forbidden = [
+        ("PATCH", "/repos/owner/repo"),
+        ("DELETE", "/repos/owner/repo"),
+        ("PUT", "/repos/owner/repo/actions/secrets/TOKEN"),
+        ("GET", "/repos/owner/repo/actions/secrets"),
+        ("POST", "/repos/owner/repo/hooks"),
+        ("PUT", "/repos/owner/repo/collaborators/someone"),
+        ("DELETE", "/repos/owner/repo/actions/runs/1"),
+        ("POST", "/user/keys"),
+        ("GET", "/orgs/my-org/members"),
+        ("POST", "/orgs/my-org/repos"),
+    ]
+    for method, path in admin_forbidden:
+        try:
+            check_allowed(method, path)
+        except ForbiddenGitHubCall:
+            check(f"запрещён {method} {path}", True)
+        else:
+            check(f"запрещён {method} {path}", False, "проверка пропустила вызов")
+
+    # Обычное чтение и запись в issues не должны попадать под запрет.
+    for method, path in [
+        ("GET", "/repos/owner/repo/issues"),
+        ("GET", "/repos/owner/repo/pulls"),
+        ("GET", "/user/repos"),
+        ("GET", "/user"),
+    ]:
+        try:
+            check_allowed(method, path)
+            check(f"чтение не задето: {method} {path}", True)
+        except ForbiddenGitHubCall as error:
+            check(f"чтение не задето: {method} {path}", False, str(error)[:100])
+
+    # ---------- дыры, найденные лидом: перенос владения и метаданные ----------
+    # Каждый путь проверяется дважды: напрямую и через шов _request с
+    # контролем журнала заглушки. Второе — доказательство, что запрос не ушёл.
+    lead_holes = [
+        ("POST", "/repos/owner/repo/transfer", "перенос владельцу"),
+        ("PUT", "/repos/owner/repo/topics", "темы репозитория"),
+        ("POST", "/repos/owner/repo/pages", "включение Pages"),
+        ("PATCH", "/repos/owner/repo/", "настройки со слешем на конце"),
+        ("DELETE", "/repos/owner/repo/tags/v1.0", "удаление тега версии"),
+    ]
+    for method, path, note in lead_holes:
+        try:
+            check_allowed(method, path)
+        except ForbiddenGitHubCall:
+            check(f"закрыта дыра ({note}): {method} {path}", True)
+        else:
+            check(f"закрыта дыра ({note}): {method} {path}", False,
+                  "проверка пропустила вызов")
+
+    # Нормализация пути: слеш, двойной слеш и query — тот же вызов для GitHub.
+    for variant in ["/repos/owner/repo/", "/repos/owner/repo//",
+                    "/repos/owner/repo/?x=1", "//repos/owner/repo"]:
+        try:
+            check_allowed("PATCH", variant)
+        except ForbiddenGitHubCall:
+            check(f"слеш не обходит запрет: {variant}", True)
+        else:
+            check(f"слеш не обходит запрет: {variant}", False, "обход прошёл")
+
+    # Необратимые операции, которые не должны проходить ни в каком виде.
+    near_miss = [
+        ("POST", "/repos/owner/repo/transfer/", "перенос со слешем"),
+        ("PUT", "/repos/owner/repo/pages", "изменение Pages"),
+        ("DELETE", "/repos/owner/repo/pages", "выключение Pages"),
+        ("POST", "/repos/owner/repo/forks", "создание форка"),
+        ("POST", "/repos/owner/repo/merge-upstream", "слияние upstream"),
+        ("PUT", "/repos/owner/repo/import", "импорт"),
+        ("DELETE", "/repos/owner/repo/releases/1", "удаление релиза"),
+        ("DELETE", "/repos/owner/repo/pulls/1", "удаление PR (Р-4)"),
+        ("POST", "/repos/owner/repo/new-endpoint-2027", "будущий подпуть API"),
+        ("GET", "/user/gists", "не нужный модулю ресурс"),
+        ("GET", "/repos/owner/repo/../../user/keys", "выход из пути через .."),
+    ]
+    for method, path, note in near_miss:
+        try:
+            check_allowed(method, path)
+        except ForbiddenGitHubCall:
+            check(f"отклонено по умолчанию ({note})", True)
+        else:
+            check(f"отклонено по умолчанию ({note})", False, "проверка пропустила вызов")
+
+    # Разрешённое по Р-3/Р-4 не должно быть задето белым списком:
+    # удаление ветки и force-push владелец прямо не запретил.
+    must_pass = [
+        ("POST", "/repos/owner/repo/releases", "создание релиза"),
+        ("GET", "/repos/owner/repo/releases", "чтение релизов"),
+        ("POST", "/repos/owner/repo/git/refs", "создание ветки"),
+        ("DELETE", "/repos/owner/repo/git/refs/heads/ai/feature", "удаление ветки"),
+        ("PATCH", "/repos/owner/repo/git/refs/heads/ai/feature", "force-push ветки"),
+        ("POST", "/repos/owner/repo/pulls", "создание PR"),
+        ("PUT", "/repos/owner/repo/pulls/1/merge", "мердж PR"),
+        ("POST", "/repos/owner/repo/issues/1/comments", "комментарий"),
+        ("GET", "/repos/owner/repo/commits/abc/check-runs", "статус CI"),
+        ("PUT", "/repos/owner/repo/contents/file.py", "коммит файла"),
+        ("POST", "/user/repos", "создание репозитория"),
+    ]
+    for method, path, note in must_pass:
+        try:
+            check_allowed(method, path)
+            check(f"разрешено по Р-3 ({note})", True)
+        except ForbiddenGitHubCall as error:
+            check(f"разрешено по Р-3 ({note})", False, str(error)[:110])
+
+    # ---------- главное: запрещённый запрос НЕ уходит в сеть ----------
+    client = GitHubClient("token", base_url)
+    Handler.request_log.clear()
+
+    raised = None
+    try:
+        client._request("PATCH", "/repos/owner/repo", payload={"private": False})
+    except ForbiddenGitHubCall as error:
+        raised = error
+    except Exception as error:  # noqa: BLE001
+        raised = error
+
+    reached = [entry for entry in Handler.request_log if entry[0] == "PATCH"]
+    check("PATCH отклонён до сети: ошибка типа ForbiddenGitHubCall",
+          isinstance(raised, ForbiddenGitHubCall),
+          f"{type(raised).__name__}: {raised}" if raised else "исключения не было")
+    check(
+        "PATCH НЕ ДОШЁЛ до заглушки",
+        not reached,
+        f"заглушка получила {reached}",
+    )
+    check(
+        "журнал заглушки вообще пуст после запрета",
+        not Handler.request_log,
+        str(Handler.request_log),
+    )
+
+    # DELETE тоже не должен доходить.
+    Handler.request_log.clear()
+    try:
+        client._request("DELETE", "/repos/owner/repo")
+    except ForbiddenGitHubCall:
+        pass
+    check(
+        "DELETE НЕ ДОШЁЛ до заглушки",
+        not [e for e in Handler.request_log if e[0] == "DELETE"],
+        str(Handler.request_log),
+    )
+
+    # Пять путей, найденных лидом: ни один не должен появиться в журнале.
+    # Здесь проверяется именно шов _request, а не чистая функция: если кто-то
+    # в будущем вызовет request_json напрямую, эти проверки упадут.
+    for method, path, note in lead_holes:
+        Handler.request_log.clear()
+        try:
+            client._request(method, path)
+        except ForbiddenGitHubCall:
+            pass
+        except Exception:  # noqa: BLE001 — сеть не должна была случиться вообще
+            pass
+        check(
+            f"до сети не дошло ({note})",
+            not Handler.request_log,
+            f"заглушка получила {Handler.request_log}",
+        )
+
+    # Чтобы эти проверки не были пустыми: разрешённый запрос ДОЛЖЕН дойти.
+    Handler.request_log.clear()
+    client.list_repos()
+    check(
+        "разрешённый запрос доходит до заглушки",
+        any(entry[0] == "GET" and entry[1] == "/user/repos" for entry in Handler.request_log),
+        str(Handler.request_log),
+    )
+
+    # ---------- create_repo и автообнаружение ----------
+    Handler.created_repos.clear()
+    created = client.create_repo("new-module", private=True, description="тестовый")
+    check("create_repo вернул owner/name", created == "octocat/new-module", created)
+    check("запрос создания дошёл до заглушки", len(Handler.created_repos) == 1,
+          str(len(Handler.created_repos)))
+    if Handler.created_repos:
+        payload = Handler.created_repos[0]
+        check("в запросе создания есть имя", payload.get("name") == "new-module", str(payload))
+        check("приватность передана", payload.get("private") is True, str(payload))
+        check("описание передано", payload.get("description") == "тестовый", str(payload))
+
+    discovered = client.list_repos()
+    check(
+        "автообнаружение вернуло репозитории",
+        discovered == ["owner/repo", "owner/second"],
+        str(discovered),
+    )
+
+    # ---------- обход двух репозиториев за один тик ----------
+    multi_dir = state_dir / "multi"
+    multi_dir.mkdir(parents=True, exist_ok=True)
+
+    # AI_BASE_URL мог остаться изменённым предыдущими разделами (в [16] он
+    # ставится на порт Ollama). Для этого раздела возвращаем адрес заглушки,
+    # иначе проверка «оба репозитория обработаны» зависела бы от порядка
+    # разделов: без работающей модели уведомления шли бы по ветке fail_open.
+    saved_env = {
+        name: os.environ.get(name)
+        for name in (
+            "GITHUB_REPOS",
+            "GITHUB_REPO",
+            "GITHUB_SEND_HISTORY",
+            "AI_BASE_URL",
+            "AI_FAIL_OPEN",
+        )
+    }
+    os.environ["GITHUB_REPOS"] = "owner/repo, owner/second"
+    os.environ.pop("GITHUB_REPO", None)
+    os.environ["GITHUB_SEND_HISTORY"] = "true"
+    os.environ["AI_BASE_URL"] = base_url
+    os.environ["AI_FAIL_OPEN"] = "false"
+    Handler.ai_should_fail = False
+    try:
+        multi_settings = Settings.from_env(multi_dir)
+        check(
+            "настройки содержат два репозитория",
+            multi_settings.github_repos == ("owner/repo", "owner/second"),
+            str(multi_settings.github_repos),
+        )
+        Handler.sent_messages.clear()
+        Handler.ai_requests.clear()
+        multi_worker = Worker(multi_settings)
+        check("worker знает оба репозитория", multi_worker.repos == ["owner/repo", "owner/second"],
+              str(multi_worker.repos))
+        multi_worker.tick(0)
+        texts = [m.get("text", "") for m in Handler.sent_messages]
+        check(
+            "за один тик обработаны оба репозитория",
+            any("owner/repo" in text for text in texts)
+            and any("owner/second" in text for text in texts),
+            f"сообщений {len(texts)}",
+        )
+        # Сводка должна быть настоящей: если бы адрес модели остался от
+        # другого раздела, сообщения ушли бы по ветке fail_open, и проверка
+        # выше проходила бы по неверной причине.
+        check(
+            "сводка получена от модели, а не заглушка fail_open",
+            multi_worker.ai_failures == 0 and len(Handler.ai_requests) >= 2,
+            f"сбоев модели {multi_worker.ai_failures}, запросов {len(Handler.ai_requests)}",
+        )
+
+        # Созданный репозиторий попадает в опрос без перезапуска (Р-9).
+        before = len(multi_worker.repos)
+        multi_worker.create_repo("created-inline", private=True)
+        check(
+            "созданный репозиторий добавлен в опрос",
+            "octocat/created-inline" in multi_worker.repos
+            and len(multi_worker.repos) == before + 1,
+            str(multi_worker.repos),
+        )
+
+        # Автообнаружение не дублирует уже известные репозитории.
+        added = multi_worker.discover_repos()
+        check(
+            "автообнаружение не дублирует известные",
+            added == [] and multi_worker.repos.count("owner/repo") == 1,
+            f"added={added}, repos={multi_worker.repos}",
+        )
+    finally:
+        for name, value in saved_env.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
 def test_state_shape_fixes(state_dir: Path) -> None:
     """Валидный JSON неправильной формы не должен ронять старт модуля.
 
@@ -1020,6 +1433,7 @@ def main() -> int:
         test_format_fixes()
         test_bot_log_levels()
         test_state_shape_fixes(temp_dir)
+        test_multi_repo(base, temp_dir)
     finally:
         server.shutdown()
         server.server_close()

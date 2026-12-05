@@ -52,8 +52,11 @@ class Worker:
     ) -> None:
         self.settings = settings
         self.github = github or GitHubClient(
-            settings.github_token, settings.github_repo, settings.github_api_url
+            settings.github_token, settings.github_api_url
         )
+        # Список репозиториев изменяемый: create_repo добавляет созданный
+        # репозиторий сюда, чтобы он начал опрашиваться без перезапуска.
+        self.repos: list[str] = list(settings.github_repos)
         self.telegram = telegram or TelegramClient(
             settings.telegram_token, settings.telegram_chat_id, settings.telegram_api_url
         )
@@ -104,8 +107,11 @@ class Worker:
         Падать здесь дешевле: панель покажет причину сразу, а не после минуты
         тишины в чате, когда выяснится, что токен неверный.
         """
-        login = self.github.verify()
-        self.log(f"GitHub: токен принят, репозиторий {self.github.repo}, владелец {login or '—'}")
+        login = self.github.verify(tuple(self.repos))
+        self.log(
+            f"GitHub: токен принят, владелец {login or '—'}, "
+            f"репозиториев {len(self.repos)}: {', '.join(self.repos)}"
+        )
 
         username = self.telegram.verify()
         self.log(f"Telegram: бот @{username}, чат {self.settings.telegram_chat_id}")
@@ -129,22 +135,29 @@ class Worker:
     # ---------- работа ----------
 
     def tick(self, index: int) -> None:
-        """Одна итерация: забрать события, отправить новые."""
+        """Одна итерация: забрать события по всем репозиториям, отправить новые."""
         self.polls += 1
 
-        try:
-            events = self.github.fetch_events(
-                self.settings.github_events, self.settings.github_fetch_limit
-            )
-        except Exception as error:
-            # Ошибка GitHub не должна убивать процесс: панель перезапускает
-            # модуль, а на 5xx перезапуск ничего не исправит. Ждём следующий тик.
-            self.failed += 1
-            self.log(f"GitHub недоступен, пропускаю тик: {error}")
-            return
+        events: list[Issue] = []
+        for repo in list(self.repos):
+            try:
+                found = self.github.fetch_events(
+                    repo, self.settings.github_events, self.settings.github_fetch_limit
+                )
+            except Exception as error:
+                # Ошибка GitHub не должна убивать процесс: панель перезапускает
+                # модуль, а на 5xx перезапуск ничего не исправит. Ждём следующий
+                # тик. Один упавший репозиторий не должен лишать остальные
+                # опроса — поэтому ошибка ловится внутри цикла по репозиториям.
+                self.failed += 1
+                self.log(f"GitHub недоступен для {repo}, пропускаю его в этом тике: {error}")
+                continue
+            events.extend(found)
 
         if self.settings.log_level == "debug":
-            self.log(f"debug: тик {index}, событий от GitHub: {len(events)}")
+            self.log(
+                f"debug: тик {index}, репозиториев {len(self.repos)}, событий: {len(events)}"
+            )
 
         fresh: list[Issue] = []
         for event in events:
@@ -208,7 +221,7 @@ class Worker:
 
         if event.kind in ("issue", "pull_request") and event.comments and not event.last_comment:
             try:
-                author, text = self.github.fetch_last_comment(event)
+                author, text = self.github.fetch_last_comment(event.repo, event)
                 event.last_comment_author = author
                 event.last_comment = text
             except Exception as error:
@@ -241,6 +254,39 @@ class Worker:
         self.state.mark(event.fingerprint, event.key)
         self.sent += 1
         self.log(f"отправлено: {event.heading} — {event.short_title[:60]} (частей: {parts})")
+
+    # ---------- новые репозитории (Р-9) ----------
+
+    def discover_repos(self) -> list[str]:
+        """Добавляет к опросу репозитории, доступные токену.
+
+        Автообнаружение (Р-9): не нужно вручную перечислять всё, к чему есть
+        доступ. Уже известные репозитории не дублируются.
+        """
+        try:
+            found = self.github.list_repos()
+        except Exception as error:
+            self.log(f"автообнаружение репозиториев не удалось: {error}")
+            return []
+
+        added = [repo for repo in found if repo not in self.repos]
+        for repo in added:
+            self.repos.append(repo)
+        if added:
+            self.log(f"автообнаружение: добавлено {len(added)} репозиториев ({', '.join(added)})")
+        return added
+
+    def create_repo(self, name: str, private: bool = True, description: str = "") -> str:
+        """Создаёт репозиторий и сразу ставит его в очередь опроса.
+
+        Возвращает owner/name созданного репозитория. Здесь же он попадает в
+        список опроса — по Р-9 созданный репозиторий не требует перезапуска.
+        """
+        created = self.github.create_repo(name, private=private, description=description)
+        if created not in self.repos:
+            self.repos.append(created)
+        self.log(f"создан репозиторий {created}, добавлен в опрос")
+        return created
 
     # ---------- итоги ----------
 

@@ -116,7 +116,10 @@ def run(args: list[str]) -> int:
         return EXIT_FAILED
 
     log("старт модуля")
-    log(f"репозиторий {settings.github_repo}, интервал опроса {settings.poll_seconds:g} с")
+    log(
+        f"репозитории ({len(settings.github_repos)}): "
+        f"{', '.join(settings.github_repos)}, интервал опроса {settings.poll_seconds:g} с"
+    )
 
     # Каталог данных создаём здесь, но ошибку показываем понятной строкой:
     # если в корне лежит ФАЙЛ data вместо каталога, панель должна увидеть

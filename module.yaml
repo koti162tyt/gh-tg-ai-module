@@ -32,9 +32,13 @@ env:
     secret: true
     description: "personal access token с правом читать репозиторий (classic: repo, fine-grained: Issues/Pull requests read)"
 
-  GITHUB_REPO:
+  GITHUB_REPOS:
     required: true
-    description: "репозиторий в виде owner/repo; ссылку https://github.com/owner/repo тоже принимает"
+    description: "список репозиториев через запятую или перевод строки: owner/repo, owner2/repo2; ссылки https://github.com/owner/repo тоже принимает"
+
+  GITHUB_REPO:
+    required: false
+    description: "устарела, используйте GITHUB_REPOS: одиночный репозиторий owner/repo. Оставлена для уже настроенных установок и работает как список из одного"
 
   AI_API_KEY:
     required: false
