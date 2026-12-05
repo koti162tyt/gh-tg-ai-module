@@ -95,3 +95,6 @@ Thumbs.db
 notes/
 scratch/
 *.local.md
+
+# Служебные файлы сообщений коммита.
+.git-msg.txt

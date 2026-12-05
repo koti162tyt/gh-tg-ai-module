@@ -118,7 +118,17 @@ def run(args: list[str]) -> int:
     log("старт модуля")
     log(f"репозиторий {settings.github_repo}, интервал опроса {settings.poll_seconds:g} с")
 
-    settings.ensure_dirs()
+    # Каталог данных создаём здесь, но ошибку показываем понятной строкой:
+    # если в корне лежит ФАЙЛ data вместо каталога, панель должна увидеть
+    # «не могу создать каталог данных: <путь>», а не трейсбек FileExistsError.
+    try:
+        settings.ensure_dirs()
+    except OSError as error:
+        log(
+            f"не могу создать каталог данных {settings.state_path.parent}: {error}",
+            "warn",
+        )
+        return EXIT_FAILED
 
     # Worker импортируется после настроек: он читает их при создании.
     from worker import Worker

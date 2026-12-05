@@ -416,7 +416,12 @@ def test_end_to_end(base_url: str, state_dir: Path) -> None:
     settings.state_path.write_text("{это не json", encoding="utf-8")
     recovered = State.load(settings.state_path)
     check("пустое состояние вместо падения", recovered.size == 0)
-    check("битый файл переименован", (settings.state_path.parent / "state.json.broken").exists())
+    # Имя копии теперь содержит отметку времени: одинаковое имя затирало
+    # предыдущую копию при втором повреждении (проверка в разделе [23]).
+    check(
+        "битый файл переименован",
+        bool(list(settings.state_path.parent.glob("state.json.broken-*"))),
+    )
 
     print("\n[15] атомарное сохранение")
     recovered.mark("issue:owner/repo:99@2026-12-05T00:00:00Z")
@@ -853,6 +858,124 @@ def test_bot_log_levels() -> None:
             os.environ["LOG_LEVEL"] = saved
 
 
+def test_state_shape_fixes(state_dir: Path) -> None:
+    """Валидный JSON неправильной формы не должен ронять старт модуля.
+
+    Все три проверки падали на коде до исправления: load() вызывал
+    data.get("sent") без проверки типа, копия битого файла всегда называлась
+    .broken, а ensure_dirs() стоял вне try в bot.run().
+    """
+    import io
+    import traceback
+    from contextlib import redirect_stdout
+
+    from core.state import State
+
+    print("\n[23] устойчивость состояния и старта")
+
+    # ВАЛИДНЫЙ JSON, но не объект: JSONDecodeError его не ловит, а раньше
+    # data.get("sent") падал AttributeError, и модуль не стартовал вовсе.
+    shapes = [
+        ("список", "[1, 2, 3]"),
+        ("строка", '"abc"'),
+        ("число", "42"),
+        ("null", "null"),
+        ("true", "true"),
+    ]
+    for name, content in shapes:
+        wrong_path = state_dir / f"shape-{name}.json"
+        wrong_path.write_text(content, encoding="utf-8")
+        try:
+            loaded = State.load(wrong_path)
+        except Exception as error:  # noqa: BLE001 — ловим регрессию любого типа
+            check(
+                f"список вместо объекта не роняет load: {name}",
+                False,
+                f"{type(error).__name__}: {error}",
+            )
+            continue
+        check(
+            f"неверная форма даёт пустое состояние: {name}",
+            loaded.size == 0 and len(loaded.recent) == 0,
+            f"size={loaded.size}",
+        )
+        check(
+            f"неверная форма сохранена в копию: {name}",
+            bool(list(state_dir.glob(f"shape-{name}.json.broken-*"))),
+            "копии нет",
+        )
+
+    # Объект без sent — штатная ситуация: пустая история, без копий.
+    plain_path = state_dir / "plain.json"
+    plain_path.write_text('{"version": 2}', encoding="utf-8")
+    plain = State.load(plain_path)
+    check("объект без sent читается как пустой", plain.size == 0)
+    check(
+        "корректный JSON не считается повреждённым",
+        not list(state_dir.glob("plain.json.broken-*")),
+    )
+
+    # Два повреждения подряд не должны затирать первую копию: раньше обе
+    # писались в state.json.broken, и разобрать первый случай было нельзя.
+    twice_dir = state_dir / "twice"
+    twice_dir.mkdir(parents=True, exist_ok=True)
+    twice_path = twice_dir / "state.json"
+    for content in ("{первое повреждение", "{второе повреждение"):
+        twice_path.write_text(content, encoding="utf-8")
+        State.load(twice_path)
+
+    copies = sorted(twice_dir.glob("state.json.broken-*"))
+    check("два повреждения дали две копии", len(copies) == 2, f"копий {len(copies)}")
+    contents = {copy.read_text(encoding="utf-8") for copy in copies}
+    check(
+        "первая копия не затёрта второй",
+        contents == {"{первое повреждение", "{второе повреждение"},
+        str(sorted(contents)),
+    )
+
+    # ФАЙЛ data вместо каталога: bot.run() обязан вернуть код 1 и написать
+    # причину, а не упасть трейсбеком FileExistsError.
+    import bot as bot_module
+
+    root = state_dir / "fileroot"
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "data").write_text("я файл, а не каталог", encoding="utf-8")
+
+    saved_env = {
+        name: os.environ.get(name)
+        for name in ("GITHUB_REPO", "TELEGRAM_CHAT_ID", "GITHUB_TOKEN", "AI_API_KEY")
+    }
+    # Подменяем корень модуля, чтобы run() работал с временным каталогом.
+    original_root = bot_module.MODULE_ROOT
+    bot_module.MODULE_ROOT = str(root)
+    buffer = io.StringIO()
+    exit_code = None
+    raised = None
+    try:
+        with redirect_stdout(buffer):
+            exit_code = bot_module.run(["--once"])
+    except Exception as error:  # noqa: BLE001
+        raised = error
+        traceback.print_exc(file=buffer)
+    finally:
+        bot_module.MODULE_ROOT = original_root
+        for name, value in saved_env.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+    output = buffer.getvalue()
+    check("файл data вместо каталога не даёт трейсбек", raised is None,
+          f"{type(raised).__name__}: {raised}" if raised else "")
+    check("файл data вместо каталога даёт код 1", exit_code == 1, str(exit_code))
+    check(
+        "сообщение называет каталог данных",
+        "каталог данных" in output and "data" in output,
+        output.strip()[:160],
+    )
+
+
 # ============================================================
 # Запуск
 # ============================================================
@@ -896,6 +1019,7 @@ def main() -> int:
         test_state_fixes(temp_dir)
         test_format_fixes()
         test_bot_log_levels()
+        test_state_shape_fixes(temp_dir)
     finally:
         server.shutdown()
         server.server_close()

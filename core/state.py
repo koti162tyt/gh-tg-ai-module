@@ -42,6 +42,43 @@ MAX_ENTRIES = 2000
 DEFAULT_COOLDOWN_SECONDS = 15 * 60
 
 
+def _backup_name(path: Path) -> Path:
+    """Подбирает свободное имя для копии испорченного файла.
+
+    Раньше копия всегда называлась `state.json.broken`, поэтому второе
+    повреждение затирало первую копию: разобрать, что случилось в первый раз,
+    было уже нельзя. Метка времени разводит копии по времени, а счётчик
+    страхует случай, когда два повреждения попали в одну секунду.
+    """
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    candidate = path.with_suffix(f"{path.suffix}.broken-{stamp}")
+    if not candidate.exists():
+        return candidate
+    for index in range(2, 1000):
+        candidate = path.with_suffix(f"{path.suffix}.broken-{stamp}-{index}")
+        if not candidate.exists():
+            return candidate
+    # Теоретически недостижимо; любое свободное имя лучше затирания.
+    return path.with_suffix(f"{path.suffix}.broken-{stamp}-{os.getpid()}")
+
+
+def _backed_up(path: Path, reason: str) -> dict[str, int]:
+    """Сохраняет испорченный файл под уникальным именем и возвращает {}.
+
+    Пустой словарь возвращается намеренно: вызывающий код передаёт результат
+    прямо в конструктор, а история начинается с чистого листа.
+    """
+    backup = _backup_name(path)
+    try:
+        path.replace(backup)
+        print(f"[state] {reason}, сохранён как {backup.name}", flush=True)
+    except OSError as error:
+        # Переименовать не вышло (например, файл занят). Модуль всё равно
+        # продолжает работу: состояние восстановится само.
+        print(f"[state] {reason}, копию сохранить не удалось: {error}", flush=True)
+    return {}
+
+
 class State:
     """Набор отпечатков отправленных событий с сохранением на диск."""
 
@@ -72,15 +109,16 @@ class State:
         try:
             data = json.loads(raw or "{}")
         except json.JSONDecodeError as error:
-            # Битый файл не должен останавливать модуль: переименовываем и
-            # начинаем с чистого состояния, чтобы было видно, что случилось.
-            backup = path.with_suffix(path.suffix + ".broken")
-            try:
-                path.replace(backup)
-                print(f"[state] файл повреждён ({error}), сохранён как {backup.name}", flush=True)
-            except OSError:
-                pass
-            return cls(path)
+            return cls(path, _backed_up(path, f"файл повреждён ({error})"))
+
+        # Валидный JSON может быть не объектом: [1,2,3], "abc", 42, null.
+        # Раньше вызов data.get("sent") падал AttributeError мимо обработчика
+        # JSONDecodeError, и модуль не стартовал с правдоподобным файлом.
+        if not isinstance(data, dict):
+            return cls(
+                path,
+                _backed_up(path, f"вместо объекта записан {type(data).__name__}"),
+            )
 
         sent = data.get("sent")
         if not isinstance(sent, dict):
