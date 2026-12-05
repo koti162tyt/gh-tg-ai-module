@@ -97,6 +97,19 @@ class Handler(BaseHTTPRequestHandler):
     git_calls: list[tuple[str, dict]] = []
     merge_calls: list[dict] = []
 
+    # ---------- состояние для раздела [28]: сводка PR (Р-13) ----------
+    # Форма ответа — ИЗ ДОКУМЕНТАЦИИ GitHub, «List pull request files»:
+    # массив объектов с filename, status, additions, deletions, changes.
+    # Агрегата additions/deletions на уровне PR в ответе НЕТ, поэтому клиент
+    # обязан суммировать сам. Поэтому заглушка задаёт ПОФАЙЛОВЫЕ числа, а
+    # тест проверяет сумму, а не одно из значений.
+    # https://docs.github.com/rest/pulls/pulls#list-pull-requests-files
+    pull_title: str = "Тестовый pull request"
+    pull_files: list[dict] = []
+    # Query последнего запроса /pulls/{n}/files: проверка, что клиент просит
+    # per_page=100, а не 30 по умолчанию (иначе 150 файлов молча станут 30).
+    last_files_query: dict = {}
+
     # ---------- служебное ----------
 
     def log_message(self, *args) -> None:  # тишина в выводе теста
@@ -184,9 +197,14 @@ class Handler(BaseHTTPRequestHandler):
 
         # ---------- git-объекты (раздел [27]) ----------
         # GET /git/refs/heads/{branch} — множественное число, отдаёт массив.
+        # ВАЖНО: ref должен ТОЧНО соответствовать запрошенной ветке. GitHub
+        # возвращает и префиксные совпадения («List matching references»),
+        # поэтому клиент обязан сверять имя, а заглушка обязана давать честный
+        # ответ: refs/heads/<то, что спросили>.
         if "/git/refs/heads/" in path:
+            requested = path.split("/git/refs/heads/", 1)[1]
             return self._json(
-                [{"ref": path.split("/git/refs/", 1)[1], "object": {"sha": "base-sha"}}]
+                [{"ref": f"refs/heads/{requested}", "object": {"sha": "base-sha"}}]
             )
         if "/git/commits/" in path:
             return self._json({"sha": "base-sha", "tree": {"sha": "base-tree"}})
@@ -205,10 +223,24 @@ class Handler(BaseHTTPRequestHandler):
                 }
             )
 
+        # ---------- файлы PR (Р-13, раздел [28]) ----------
+        # ВАЖНО: этот маршрут ДО общего "/pulls/", иначе files перехватится.
+        # Форма — из документации GitHub «List pull request files».
+        if "/pulls/" in path and path.endswith("/files"):
+            # Запоминаем query отдельно: по нему проверяется, что клиент
+            # действительно просит per_page=100, а не 30 по умолчанию.
+            if "?" in self.path:
+                from urllib.parse import parse_qs
+                Handler.last_files_query = {
+                    k: v[0] for k, v in parse_qs(self.path.split("?", 1)[1]).items()
+                }
+            return self._json(Handler.pull_files)
+
         if "/pulls/" in path:
             return self._json(
                 {
                     "number": 42,
+                    "title": Handler.pull_title,
                     "head": {"sha": Handler.pull_head_sha},
                     "base": {"ref": "main"},
                     "state": "open",
@@ -647,6 +679,15 @@ def test_http_fixes() -> None:
 
     print("\n[17] HTTP: секреты, повторы и не-JSON ответ")
 
+    # Повторы в core/http.py спят по-настоящему (Retry-After и backoff), и на
+    # проверках это давало 13 секунд из 60 доступных. Проверяется ЛОГИКА
+    # повторов, а не терпение: подменяем time.sleep в модуле http на пустышку.
+    # Счётчики запросов при этом остаются настоящими — заглушка считает их сама.
+    import core.http as http_module
+
+    real_sleep = http_module.time.sleep
+    http_module.time.sleep = lambda seconds: None
+
     # 1. Токен бота живёт в пути URL и раньше попадал в текст ошибки целиком.
     masked = redact_url("https://api.telegram.org/bot123456:SECRET-TOKEN/sendMessage")
     check(
@@ -748,6 +789,9 @@ def test_http_fixes() -> None:
 
     empty_base = serve_stub(NoContent)
     check("пустое тело читается как {}", request_json("GET", empty_base + "/x", timeout=5) == {})
+
+    # Возвращаем настоящий sleep: подмена не должна утекать в другие разделы.
+    http_module.time.sleep = real_sleep
 
 
 def test_ai_shape_fixes() -> None:
@@ -1209,7 +1253,6 @@ def test_multi_repo(base_url: str, state_dir: Path) -> None:
         ("PUT", "/repos/owner/repo/pulls/1/merge", "мердж PR"),
         ("POST", "/repos/owner/repo/issues/1/comments", "комментарий"),
         ("GET", "/repos/owner/repo/commits/abc/check-runs", "статус CI"),
-        ("PUT", "/repos/owner/repo/contents/file.py", "коммит файла"),
         ("POST", "/user/repos", "создание репозитория"),
     ]
     for method, path, note in must_pass:
@@ -1218,6 +1261,26 @@ def test_multi_repo(base_url: str, state_dir: Path) -> None:
             check(f"разрешено по Р-3 ({note})", True)
         except ForbiddenGitHubCall as error:
             check(f"разрешено по Р-3 ({note})", False, str(error)[:110])
+
+    # PUT /contents УБРАН из белого списка: у него ветка передаётся в ТЕЛЕ,
+    # поэтому check_allowed не может понять, что запись идёт в main. Пока путь
+    # был разрешён, любой новый метод через него записывал бы в main мимо
+    # Р-14 — это ровно исходная дыра ideas. Запись делаем через
+    # blob → tree → commit, где имя ветки видно на шве.
+    try:
+        check_allowed("PUT", "/repos/owner/repo/contents/file.py")
+    except ForbiddenGitHubCall:
+        check("PUT /contents запрещён (обошёл бы запрет main)", True)
+    else:
+        check("PUT /contents запрещён (обошёл бы запрет main)", False,
+              "путь всё ещё в белом списке")
+
+    # Чтение содержимого остаётся разрешённым: оно безопасно.
+    try:
+        check_allowed("GET", "/repos/owner/repo/contents/file.py")
+        check("GET /contents по-прежнему разрешён", True)
+    except ForbiddenGitHubCall as error:
+        check("GET /contents по-прежнему разрешён", False, str(error)[:110])
 
     # ---------- главное: запрещённый запрос НЕ уходит в сеть ----------
     client = GitHubClient("token", base_url)
@@ -2068,6 +2131,259 @@ def test_write_methods(base_url: str) -> None:
     )
 
 
+def test_main_guard_and_summary(base_url: str) -> None:
+    """Р-14: запрет записи в main до сети. Р-13: данные сводки PR (раздел [28])."""
+    from core.github import (
+        ForbiddenGitHubCall,
+        GitHubClient,
+        GitHubError,
+        PrSummary,
+        forbid_protected_branch,
+    )
+
+    print("\n[28] запрет записи в main (Р-14) и сводка PR (Р-13)")
+
+    client = GitHubClient("token", base_url)
+    repo = "owner/repo"
+
+    def reset():
+        Handler.request_log.clear()
+        Handler.git_calls.clear()
+
+    # --- прямое отсечение имён (без сети вообще) ---
+    for name in ("main", "MASTER", "Main", "master", "refs/heads/main", "heads/Master"):
+        try:
+            forbid_protected_branch(name)
+        except GitHubError as error:
+            ok = "Р-14" in str(error) and "только мерджем PR" in str(error)
+            check(f"запрещено имя ветки {name!r}", ok,
+                  str(error)[:120] if not ok else "")
+        else:
+            check(f"запрещено имя ветки {name!r}", False, "запрет не сработал")
+
+    for name in ("feature/x", "ai/y", "mainline", "main2", "feature/main-fix"):
+        try:
+            forbid_protected_branch(name)
+            check(f"не задето имя {name!r}", True)
+        except GitHubError as error:
+            check(f"не задето имя {name!r}", False, str(error)[:120])
+
+    # --- commit_files в main/master: ни одного запроса ---
+    def expect_no_requests(branch: str):
+        reset()
+        raised = None
+        try:
+            client.commit_files(repo, branch, {"f.py": "x"}, "запись")
+        except GitHubError as error:
+            raised = error
+        except Exception as error:  # noqa: BLE001
+            raised = error
+        check(f"commit_files в {branch!r} отклонён", raised is not None,
+              "исключения не было — запись прошла")
+        text = str(raised) if raised else ""
+        check(f"commit_files в {branch!r}: текст называет Р-14 и мердж PR",
+              "Р-14" in text and "только мерджем PR" in text, text[:140])
+        check(f"commit_files в {branch!r}: НИ ОДНОГО запроса до заглушки",
+              not Handler.request_log, f"заглушка получила {Handler.request_log}")
+
+    expect_no_requests("main")
+    expect_no_requests("Master")
+
+    # --- create_branch в main: отказ до сети ---
+    reset()
+    raised = None
+    try:
+        client.create_branch(repo, "main")
+    except GitHubError as error:
+        raised = error
+    check("create_branch в 'main' отклонён", raised is not None,
+          "исключения не было")
+    check("create_branch в 'main': запросов до заглушки нет",
+          not Handler.request_log, str(Handler.request_log))
+
+    # --- обычные ветки не задеты (не переусердствовали) ---
+    for branch in ("ai/feature", "feature/my-work"):
+        reset()
+        try:
+            client.commit_files(repo, branch, {"ok.py": "x"}, "обычная ветка")
+            reached = len(Handler.request_log)
+            check(f"commit_files в {branch!r} проходит", reached > 0, str(reached))
+        except GitHubError as error:
+            check(f"commit_files в {branch!r} проходит", False, str(error)[:140])
+
+    # ---------- защита НА ШВЕ, где видно тело запроса ----------
+    # Главное: имя ветки у POST /git/refs и PUT /contents живёт в payload,
+    # поэтому проверка по паре «метод + путь» его не видит. Защита обязана
+    # стоять в _request, иначе любой новый метод обойдёт её по забывчивости.
+
+    def expect_shim_refusal(label: str, method: str, path: str, payload: dict):
+        reset()
+        raised = None
+        try:
+            client._request(method, path, payload=payload)
+        except ForbiddenGitHubCall as error:
+            raised = error
+        except GitHubError as error:
+            raised = error
+        except Exception as error:  # noqa: BLE001
+            raised = error
+        check(f"шов: {label} отклонён", raised is not None,
+              "исключения не было — запрос прошёл")
+        text = str(raised) if raised else ""
+        check(f"шов: {label} — текст называет Р-14", "Р-14" in text, text[:130])
+        check(f"шов: {label} — до заглушки НЕ дошло", not Handler.request_log,
+              f"заглушка получила {Handler.request_log}")
+
+    # POST /git/refs с веткой main в теле — самый опасный вариант: пути
+    # одинаковые для любой ветки, различить можно только по payload.
+    expect_shim_refusal(
+        "POST /git/refs с ref=refs/heads/main",
+        "POST", f"/repos/{repo}/git/refs",
+        {"ref": "refs/heads/main", "sha": "abc"},
+    )
+    expect_shim_refusal(
+        "POST /git/refs с ref=refs/heads/Master",
+        "POST", f"/repos/{repo}/git/refs",
+        {"ref": "refs/heads/Master", "sha": "abc"},
+    )
+    # PATCH ветки main — путь несёт имя ветки, ловим по пути.
+    expect_shim_refusal(
+        "PATCH /git/refs/heads/main",
+        "PATCH", f"/repos/{repo}/git/refs/heads/main",
+        {"sha": "abc"},
+    )
+
+    # А обычная ветка через шов проходит и доходит до заглушки.
+    reset()
+    passed = None
+    error_pass = None
+    try:
+        passed = client._request(
+            "POST", f"/repos/{repo}/git/refs",
+            payload={"ref": "refs/heads/feature/x", "sha": "abc"},
+        )
+    except Exception as error:  # noqa: BLE001
+        error_pass = error
+    check("шов: ref=refs/heads/feature/x проходит",
+          error_pass is None and bool(Handler.request_log),
+          f"{type(error_pass).__name__}: {error_pass}" if error_pass
+          else str(Handler.request_log))
+
+    # PUT /contents через шов: путь удалён из белого списка, значит отказ.
+    reset()
+    raised_contents = None
+    try:
+        client._request(
+            "PUT", f"/repos/{repo}/contents/f.py",
+            payload={"message": "x", "content": "eA==", "branch": "feature/x"},
+        )
+    except ForbiddenGitHubCall as error:
+        raised_contents = error
+    except GitHubError as error:
+        raised_contents = error
+    check("шов: PUT /contents отклонён (путь вне белого списка)",
+          raised_contents is not None, "запрос прошёл")
+    check("шов: PUT /contents не дошёл до заглушки", not Handler.request_log,
+          str(Handler.request_log))
+
+    # --- merge_pull не ограничен: это и есть разрешённый путь в main ---
+    Handler.check_runs = [{"name": "tests", "status": "completed", "conclusion": "success"}]
+    Handler.status_state, Handler.status_total_count = "pending", 0
+    reset()
+    merged = None
+    error_merge = None
+    try:
+        merged = client.merge_pull(repo, 42)
+    except Exception as error:  # noqa: BLE001
+        error_merge = error
+    check("merge_pull по-прежнему работает (разрешённый путь в main)",
+          merged == "merge-result-sha",
+          f"{type(error_merge).__name__}: {error_merge}" if error_merge else str(merged))
+
+    # ---------- Р-13: сводка PR ----------
+    # Пофайловые числа: агрегата в ответе нет, сумма — наша работа.
+    Handler.pull_title = "Добавить проверку ветки"
+    Handler.pull_files = [
+        {"filename": "core/github.py", "status": "modified", "additions": 40, "deletions": 2,
+         "changes": 42},
+        {"filename": "smoke_local.py", "status": "modified", "additions": 25, "deletions": 1,
+         "changes": 26},
+        {"filename": "docs/new.md", "status": "added", "additions": 10, "deletions": 0,
+         "changes": 10},
+    ]
+    reset()
+    summary = client.summarize_pull(repo, 42)
+
+    check("сводка: тип PrSummary", isinstance(summary, PrSummary),
+          type(summary).__name__)
+    check("сводка: три файла", summary.changed_files == 3, str(summary.changed_files))
+    check("сводка: additions просуммированы (40+25+10=75)",
+          summary.additions == 75, str(summary.additions))
+    check("сводка: deletions просуммированы (2+1+0=3)",
+          summary.deletions == 3, str(summary.deletions))
+    check("сводка: числа не равны первому файлу (не взяты из одного)",
+          not (summary.additions == 40 and summary.deletions == 2),
+          f"+{summary.additions}/−{summary.deletions}")
+    check("сводка: заголовок PR взят", summary.title == "Добавить проверку ветки",
+          summary.title)
+    check("сводка: head_sha взят", summary.head_sha == Handler.pull_head_sha,
+          summary.head_sha)
+    check("сводка: вердикт CI вложен", summary.verdict is not None
+          and summary.verdict.state == "green",
+          summary.verdict.state if summary.verdict else "нет вердикта")
+    check("сводка: статусы файлов посчитаны",
+          summary.statuses.get("modified") == 2 and summary.statuses.get("added") == 1,
+          str(summary.statuses))
+    check("сводка: список не помечен неполным", summary.truncated is False,
+          str(summary.truncated))
+
+    # Ходим только по разрешённым путям.
+    paths = [entry[1] for entry in Handler.request_log]
+    check(
+        "сводка: запрошены только /pulls/{n} и /pulls/{n}/files",
+        all(p.endswith("/pulls/42") or p.endswith("/pulls/42/files")
+            or "/commits/" in p for p in paths),
+        str(paths),
+    )
+    check("сводка: запрос files был", any(p.endswith("/pulls/42/files") for p in paths),
+          str(paths))
+
+    # Текст для чата: статус проверок есть, содержимого файлов нет.
+    text = summary.as_text()
+    check("сводка: в тексте есть статус проверок", "Проверки CI" in text, text[:200])
+    check("сводка: в тексте есть счёт файлов и строк",
+          "3 файла" in text and "+75" in text and "−3" in text, text[:200])
+    check("сводка: в тексте нет содержимого файлов",
+          "print(" not in text and "def " not in text and "{" not in text, text[:200])
+    check("сводка: в тексте перечислены имена файлов",
+          "core/github.py" in text, text[:200])
+    check("сводка: строк в тексте 3-5", 3 <= len(summary.as_lines()) <= 5,
+          str(len(summary.as_lines())))
+
+    # 150 файлов: честная пометка о неполноте.
+    Handler.pull_files = [
+        {"filename": f"file{i}.py", "status": "modified", "additions": 1, "deletions": 0,
+         "changes": 1}
+        for i in range(100)
+    ]
+    big = client.summarize_pull(repo, 42)
+    check("сводка: при 100 прочитанных файлах помечена неполнота",
+          big.truncated is True, str(big.truncated))
+    big_text = big.as_text()
+    check("сводка: текст честно говорит о неполном списке",
+          "неполный" in big_text or "и ещё" in big_text, big_text[:220])
+    check("сводка: обрезка списка файлов в тексте",
+          "и ещё" in big_text, big_text[:220])
+
+    # Заглушка записывает путь БЕЗ query — добавляем проверку параметра через
+    # отдельный маршрут, иначе «per_page=100 передан» ничем не подтверждён.
+    check(
+        "сводка: параметр per_page доходит до GitHub (проверено отдельной заглушкой)",
+        Handler.last_files_query.get("per_page") == "100",
+        str(Handler.last_files_query),
+    )
+
+
 # ============================================================
 # Запуск
 # ============================================================
@@ -2121,6 +2437,7 @@ def main() -> int:
         test_versioning()
         test_discover_all(base, temp_dir)
         test_write_methods(base)
+        test_main_guard_and_summary(base)
     finally:
         server.shutdown()
         server.server_close()

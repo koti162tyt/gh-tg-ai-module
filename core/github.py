@@ -120,10 +120,23 @@ ALLOWED_CALLS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
         ("GET", r"^/repos/[^/]+/[^/]+/check-runs/[^/]+$"),
         ("GET", r"^/repos/[^/]+/[^/]+/check-suites/[^/]+$"),
 
-        # ---------- чтение и запись: содержимое репозитория ----------
+        # ---------- чтение содержимого репозитория ----------
         ("GET", r"^/repos/[^/]+/[^/]+/contents(/.*)?$"),
-        # Запись файла (коммит от имени ИИ) — разрешено Р-2/Р-3.
-        ("PUT", r"^/repos/[^/]+/[^/]+/contents/.*$"),
+        # PUT /contents ЗДЕСЬ СОЗНАТЕЛЬНО ОТСУТСТВУЕТ.
+        #
+        # Причина — дыра, которую он оставлял. У PUT /contents ветка передаётся
+        # В ТЕЛЕ запроса (поле branch), а не в пути. Значит check_allowed,
+        # который видит только «метод + путь», физически не может понять, что
+        # запись идёт в main: путь один и тот же для любой ветки.
+        #
+        # Пока этот шаблон был разрешён, любой новый метод через PUT /contents
+        # записывал бы в main напрямую — мимо Р-14, мимо PR, мимо CI. Это ровно
+        # тот обход, который в идеях описан как «PUT /contents в
+        # refs/heads/main обходит все проверки».
+        #
+        # Запись мы делаем другим механизмом: blob → tree → commit → PATCH refs,
+        # и там имя ветки есть в payload, поэтому защита на шве его видит
+        # (см. _forbid_protected_write). GET /contents оставлен: чтение безопасно.
 
         # ---------- чтение и запись: низкоуровневый git ----------
         ("GET", r"^/repos/[^/]+/[^/]+/git/refs.*$"),
@@ -292,6 +305,203 @@ CI_STATUS_FAILURE = frozenset({"failure", "error"})
 CI_STATUS_PENDING = frozenset({"pending"})
 
 
+# Ветки, в которые писать напрямую запрещено (Р-14). В main код попадает
+# ТОЛЬКО мерджем PR — после зелёного CI и подтверждения человеком (Р-5, Р-13).
+# master включён, потому что старые репозитории живут на нём, и запрет по
+# одному "main" оставлял бы ту же дыру под другим именем.
+PROTECTED_BRANCHES = frozenset({"main", "master"})
+
+
+def forbid_protected_branch(branch: str, method: str = "запись") -> None:
+    """Отклоняет прямую запись в защищённую ветку ДО сетевого запроса.
+
+    Без этой проверки `commit_files(repo, "main", ...)` работал: PATCH
+    /git/refs/heads/main разрешён белым списком, шаблон `.+` его пропускал.
+    То есть код ИИ попадал в main напрямую — мимо PR, мимо CI, мимо
+    подтверждения. Это ровно тот обход, который в идеях описан как
+    «PUT /contents в refs/heads/main обходит все проверки»: мы сменили способ
+    записи, но не закрыли сам обход.
+
+    Р-14: писать можно в ЛЮБЫЕ ветки, кроме main (и master как его старое имя).
+    Регистр не важен: "Main", "MASTER" — те же ветки для git-хостинга.
+
+    Args:
+        branch: имя ветки, куда метод собирается писать.
+        method: что именно запрещено — попадает в текст ошибки.
+
+    Raises:
+        GitHubError: если ветка защищённая.
+    """
+    name = (branch or "").strip()
+    # Отсекаем полную ссылку: допустимы "main", "refs/heads/main", "heads/main".
+    normalized = name
+    for prefix in ("refs/heads/", "heads/"):
+        if normalized.lower().startswith(prefix):
+            normalized = normalized[len(prefix):]
+    if normalized.strip("/").lower() in PROTECTED_BRANCHES:
+        raise GitHubError(
+            f"Р-14: {method} в ветку {branch!r} запрещена — в main/master "
+            "изменения попадают только мерджем PR, после зелёного CI и "
+            "подтверждения. Создай рабочую ветку (feature/... или ai/...) "
+            "и открой pull request"
+        )
+
+
+def _plural(count: int, one: str, few: str, many: str) -> str:
+    """Русская форма слова по числу: 1 файл, 2 файла, 5 файлов."""
+    if count % 10 == 1 and count % 100 != 11:
+        return one
+    if 2 <= count % 10 <= 4 and not 12 <= count % 100 <= 14:
+        return few
+    return many
+
+
+@dataclass
+class PrSummary:
+    """Данные сводки изменений PR перед мерджем (Р-13).
+
+    Зелёный CI доказывает, что код не сломан, но не то, что он делает
+    запрошенное. Поэтому перед мерджем человеку показывают, что именно
+    изменится: файлы, строки, статус проверок. Полный дифф в чат не идёт.
+
+    additions/deletions СУММИРУЮТСЯ по файлам на нашей стороне: у
+    GET /pulls/{n}/files нет агрегата на уровне PR, там только пофайловые
+    additions/deletions/changes. Источник формы ответа — документация GitHub
+    REST «List pull request files»:
+    https://docs.github.com/rest/pulls/pulls#list-pull-requests-files
+    (массив файлов с полями additions, deletions, changes, status).
+
+    truncated — честная пометка, что файлов больше, чем мы прочитали:
+    /pulls/{n}/files отдаёт максимум 100 за страницу. Молча показать
+    «изменено 100» там, где их 150, значит соврать в сводке.
+    """
+
+    files: list[str] = field(default_factory=list)
+    additions: int = 0
+    deletions: int = 0
+    changed_files: int = 0
+    title: str = ""
+    head_sha: str = ""
+    verdict: CiVerdict | None = None
+    truncated: bool = False
+    statuses: dict[str, int] = field(default_factory=dict)
+
+    def as_lines(self, max_files: int = 5) -> list[str]:
+        """Сводка для чата: 3-5 коротких строк, без диффа и содержимого.
+
+        Обрезка длинного списка файлов делается здесь, а не при сборе:
+        данные остаются полными, а в чат уходит читаемое.
+        """
+        lines: list[str] = []
+
+        if self.title:
+            lines.append(f"PR: {_short(self.title, 120)}")
+
+        file_word = _plural(self.changed_files, "файл", "файла", "файлов")
+        stat_line = (
+            f"Изменено: {self.changed_files} {file_word} "
+            f"(+{self.additions} / −{self.deletions})"
+        )
+        if self.truncated:
+            stat_line += " — список файлов неполный"
+        lines.append(stat_line)
+
+        if self.files:
+            shown = self.files[:max_files]
+            rest = len(self.files) - len(shown)
+            listing = ", ".join(shown)
+            if rest > 0:
+                listing += f" и ещё {rest}"
+            lines.append(f"Файлы: {listing}")
+
+        if self.verdict is not None:
+            lines.append(f"Проверки CI: {self._verdict_text()}")
+            if self.verdict.failed:
+                lines.append("Провалены: " + ", ".join(self.verdict.failed[:5]))
+
+        return lines
+
+    def _verdict_text(self) -> str:
+        verdict = self.verdict
+        if verdict is None:
+            return "неизвестно"
+        labels = {
+            "green": "зелёные",
+            "red": "есть провалы",
+            "pending": "ещё идут",
+            "none": "проверок нет",
+        }
+        label = labels.get(verdict.state, verdict.state)
+        if verdict.state == "none":
+            return f"{label} — это не то же самое, что проверки прошли"
+        return f"{label} (всего {verdict.total})"
+
+    def as_text(self, max_files: int = 5) -> str:
+        return "\n".join(self.as_lines(max_files=max_files))
+
+
+def _branch_in_payload(payload: object) -> str:
+    """Достаёт имя ветки из тела запроса, если оно там есть.
+
+    Нужно потому, что у части эндпоинтов GitHub ветка живёт В ТЕЛЕ, а не в
+    пути: POST /git/refs получает {"ref": "refs/heads/main", "sha": ...},
+    а PUT /contents — {"branch": "main", ...}. Проверка по паре «метод + путь»
+    такие запросы различить не может: путь один для любой ветки.
+    """
+    if not isinstance(payload, dict):
+        return ""
+    ref = payload.get("ref")
+    if isinstance(ref, str) and ref:
+        return ref
+    branch = payload.get("branch")
+    if isinstance(branch, str) and branch:
+        return branch
+    return ""
+
+
+def _forbid_protected_write(method: str, path: str, payload: object) -> None:
+    """Запрет записи в main/master на ШВЕ, где видно тело запроса (Р-14).
+
+    Почему именно на шве, а не в методах. `forbid_protected_branch` вызывается
+    в commit_files и create_branch — то есть защищает только те два метода,
+    про которые кто-то вспомнил. Любой будущий метод, ушедший в git/refs с
+    веткой в теле, обошёл бы запрет целиком. Здесь же проверка стоит ровно
+    там, где стоит check_allowed, и по той же причине: новый метод не сможет
+    её обойти по забывчивости.
+
+    Проверяются только ЗАПИСИ. DELETE ветки Р-4 прямо не запрещает (удаление
+    веток и force-push разрешены), поэтому DELETE не трогаем. Но и force-push
+    в main остаётся запрещён: это всё равно прямая запись в защищённую ветку.
+    """
+    verb = (method or "").upper()
+    target = _normalize_path(path or "")
+
+    # Пишем в ветку через эти пути. PUT /contents из белого списка удалён,
+    # но проверка оставлена и для него: дешёвая страховка на случай, если
+    # путь когда-нибудь вернут, — тогда запрет main продолжит работать.
+    writes_via_refs = (
+        verb in ("POST", "PATCH", "PUT")
+        and re.search(r"^/repos/[^/]+/[^/]+/git/refs(/.*)?$", target) is not None
+    )
+    writes_via_contents = (
+        verb in ("PUT", "PATCH", "DELETE")
+        and re.search(r"^/repos/[^/]+/[^/]+/contents(/.*)?$", target) is not None
+    )
+    if not (writes_via_refs or writes_via_contents):
+        return
+
+    branch = _branch_in_payload(payload)
+    # Для PATCH/DELETE путь уже несёт имя ветки: /git/refs/heads/main.
+    if not branch:
+        match = re.search(r"/git/refs/(?:heads/)?(.+)$", target)
+        if match:
+            branch = match.group(1)
+    if not branch:
+        return
+
+    forbid_protected_branch(branch, f"запись в {verb} {target}")
+
+
 @dataclass
 class Issue:
     """Нормализованное событие GitHub — то, с чем дальше работает модуль.
@@ -379,8 +589,14 @@ class GitHubClient:
         Перед отправкой проверяется пара «метод + путь». Сделано именно здесь,
         а не в вызывающих методах: новый метод не сможет обойти проверку,
         забыв её вызвать.
+
+        Вторая проверка — Р-14 — тоже стоит здесь, потому что имя ветки часто
+        передаётся В ТЕЛЕ запроса (POST /git/refs, PUT /contents), и по паре
+        «метод + путь» его не видно вообще. Держать её в отдельных методах
+        означало бы защищать только те методы, про которые вспомнили.
         """
         check_allowed(method, path)
+        _forbid_protected_write(method, path, payload)
         return request_json(
             method,
             f"{self.api_url}{path}",
@@ -680,24 +896,57 @@ class GitHubClient:
     def _ref_sha(self, repo: str, branch: str) -> str:
         """sha вершины ветки. Отдельный помощник, чтобы ошибка была внятной.
 
-        Используется GET /git/refs/heads/{branch} — МНОЖЕСТВЕННОЕ число,
-        GitHub отдаёт массив (так этот путь и разрешён в белом списке).
+        Используется GET /git/refs/heads/{branch} — МНОЖЕСТВЕННОЕ число, GitHub
+        отдаёт массив (этот путь и разрешён в белом списке).
+
+        ВАЖНО про семантику этого эндпоинта. Документация GitHub называет его
+        «List matching references» и предупреждает прямо: «If the :ref doesn't
+        exist in the repository, but existing refs start with :ref, they will be
+        returned as an array» (https://docs.github.com/en/rest/git/refs).
+
+        То есть запрос несуществующей ветки `ai/fix` вернёт массив с `ai/fix-old`.
+        Пока мы брали refs[0] без сверки имени, commit_files отправлял коммит в
+        историю ЧУЖОЙ ветки, а create_branch создавал ветку не от того коммита,
+        который просили. Поэтому имя сверяется ТОЧНО, а не «первый из похожих».
         """
         refs = self._get(f"/repos/{repo}/git/refs/heads/{branch}")
+
+        wanted = f"refs/heads/{branch}"
+        candidates: list[dict] = []
         if isinstance(refs, list):
-            if not refs:
-                raise GitHubError(
-                    f"в репозитории {repo} нет ветки {branch!r} — "
-                    "создай её через create_branch или укажи существующую"
-                )
-            first = refs[0] if isinstance(refs[0], dict) else {}
+            candidates = [row for row in refs if isinstance(row, dict)]
         elif isinstance(refs, dict):
             # На случай, если прокси вернёт объект вместо массива.
-            first = refs
-        else:
-            first = {}
+            candidates = [refs]
 
-        sha = ((first.get("object") or {}).get("sha")) or first.get("sha")
+        # Точное совпадение имени. Префиксные совпадения (ai/fix-old для ai/fix)
+        # — это ДРУГИЕ ветки, и брать их нельзя ни при каких условиях.
+        matched = None
+        for row in candidates:
+            name = row.get("ref")
+            if isinstance(name, str) and name == wanted:
+                matched = row
+                break
+
+        if matched is None:
+            if candidates:
+                # Ветки нет, но есть похожие по префиксу: это не «нашлась», а
+                # именно «нет». Отдельный текст, чтобы путаница не повторялась.
+                similar = ", ".join(
+                    str(row.get("ref")) for row in candidates[:5] if row.get("ref")
+                )
+                raise GitHubError(
+                    f"в репозитории {repo} нет ветки {branch!r} — есть только "
+                    f"похожие по имени: {similar}. Похожая ветка — это другая "
+                    "ветка: писать в её историю нельзя. Укажи точное имя или "
+                    "создай ветку через create_branch"
+                )
+            raise GitHubError(
+                f"в репозитории {repo} нет ветки {branch!r} — "
+                "создай её через create_branch или укажи существующую"
+            )
+
+        sha = ((matched.get("object") or {}).get("sha")) or matched.get("sha")
         if not isinstance(sha, str) or not sha:
             raise GitHubError(
                 f"не удалось получить sha ветки {branch!r} в репозитории {repo}"
@@ -705,7 +954,13 @@ class GitHubClient:
         return sha
 
     def create_branch(self, repo: str, branch: str, from_branch: str = "main") -> str:
-        """Создаёт ветку от from_branch и возвращает sha её вершины."""
+        """Создаёт ветку от from_branch и возвращает sha её вершины.
+
+        Ветку main создать нельзя: она уже существует, а главное — Р-14
+        запрещает туда писать. Отказ ДО сети: GitHub вернул бы 422, но
+        оператору нужен понятный текст, а не код ответа.
+        """
+        forbid_protected_branch(branch, "создание ветки")
         base_sha = self._ref_sha(repo, from_branch)
         data = self._request(
             "POST",
@@ -732,6 +987,11 @@ class GitHubClient:
 
         files — путь в репозитории -> полный текст файла.
         """
+        # Р-14: в main только мерджем PR. Проверка стоит ДО первого запроса,
+        # иначе блобы, дерево и коммит успели бы создаться, а ветку потом
+        # пришлось бы откатывать вручную.
+        forbid_protected_branch(branch, "запись файлов")
+
         if not files:
             raise GitHubError("commit_files: нечего коммитить — список файлов пуст")
 
@@ -911,6 +1171,76 @@ class GitHubClient:
 
         return CiVerdict(state="green", total=total, reason="все проверки успешны")
 
+    # ---------- сводка изменений перед мерджем (Р-13) ----------
+
+    def summarize_pull(self, repo: str, number: int, file_limit: int = 100) -> PrSummary:
+        """Собирает данные сводки PR для показа человеку перед мерджем.
+
+        Только СБОР: отправки в чат здесь нет, канала ещё не существует.
+
+        Числа additions/deletions суммируются по файлам: у /pulls/{n}/files
+        нет агрегата на уровне PR, только пофайловые значения (документация
+        GitHub REST, «List pull request files»). Взять «из ответа» нечего —
+        именно поэтому сумма считается здесь.
+
+        file_limit — сколько файлов запрашиваем (GitHub отдаёт максимум 100
+        за страницу). Если файлов больше, ставим truncated=True: сводка не
+        должна делать вид, что прочитала всё.
+        """
+        pull = self._get(f"/repos/{repo}/pulls/{number}")
+        if not isinstance(pull, dict):
+            raise GitHubError(f"GitHub не вернул данные PR #{number} в {repo}")
+
+        title = str(pull.get("title") or "")
+        head_sha = ((pull.get("head") or {}).get("sha")) or ""
+        if not isinstance(head_sha, str) or not head_sha:
+            raise GitHubError(f"не удалось определить head.sha у PR #{number} в {repo}")
+
+        per_page = max(1, min(file_limit, 100))
+        rows = self._get(
+            f"/repos/{repo}/pulls/{number}/files",
+            {"per_page": per_page},
+        )
+        if not isinstance(rows, list):
+            rows = []
+
+        files: list[str] = []
+        additions = 0
+        deletions = 0
+        statuses: dict[str, int] = {}
+
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            name = row.get("filename")
+            if isinstance(name, str) and name:
+                files.append(name)
+            raw_add = row.get("additions")
+            raw_del = row.get("deletions")
+            additions += raw_add if isinstance(raw_add, int) else 0
+            deletions += raw_del if isinstance(raw_del, int) else 0
+            status = str(row.get("status") or "").strip().lower()
+            if status:
+                statuses[status] = statuses.get(status, 0) + 1
+
+        # Файлов может быть больше, чем отдал GitHub за одну страницу.
+        # Признак неполноты: страница заполнена целиком — значит, за ней
+        # может быть продолжение. Считаем по per_page, потому что точного
+        # общего числа в этом ответе нет.
+        truncated = len(rows) >= per_page
+
+        return PrSummary(
+            files=files,
+            additions=additions,
+            deletions=deletions,
+            changed_files=len(files),
+            title=title,
+            head_sha=head_sha,
+            verdict=self.ci_verdict(repo, head_sha),
+            truncated=truncated,
+            statuses=statuses,
+        )
+
     # ---------- мердж с гейтом ----------
 
     def merge_pull(self, repo: str, number: int, method: str = "merge") -> str:
@@ -947,11 +1277,31 @@ class GitHubClient:
                 "Р-5: мердж только после зелёного CI"
             )
 
-        data = self._request(
-            "PUT",
-            f"/repos/{repo}/pulls/{number}/merge",
-            payload={"merge_method": method, "sha": head_sha},
-        )
+        try:
+            data = self._request(
+                "PUT",
+                f"/repos/{repo}/pulls/{number}/merge",
+                payload={"merge_method": method, "sha": head_sha},
+            )
+        except HttpError as error:
+            # Коды мерджа оператор должен понимать без чтения JSON.
+            if error.status == 409:
+                raise GitHubError(
+                    f"PR #{number} в {repo} не смерджен: head изменился после "
+                    "проверки (409). Повтори: сначала обнови вердикт CI, потом мердж"
+                ) from error
+            if error.status == 405:
+                raise GitHubError(
+                    f"PR #{number} в {repo} не мерджится (405): конфликт, "
+                    "черновик или не выполнены требования репозитория"
+                ) from error
+            if error.status == 422:
+                raise GitHubError(
+                    f"PR #{number} в {repo} не смерджен (422): GitHub не принял "
+                    f"мердж — {error.body[:200]}"
+                ) from error
+            raise
+
         if isinstance(data, dict):
             merged = data.get("sha")
             if isinstance(merged, str) and merged:
@@ -960,4 +1310,12 @@ class GitHubClient:
                 raise GitHubError(
                     f"GitHub отказал в мердже PR #{number}: {data.get('message') or 'без описания'}"
                 )
+
+        # Ответ 200 без поля sha. Для merge-метода результат действительно равен
+        # head, и вернуть его честно. Для squash и rebase GitHub создаёт НОВЫЙ
+        # коммит, и head_sha — это не результат мерджа. Выдумывать sha нельзя:
+        # именно по нему человек будет искать коммит в истории. Возвращаем
+        # пустую строку, а вызывающий код обязан это учитывать.
+        if method != "merge":
+            return ""
         return head_sha
