@@ -1,0 +1,55 @@
+# Прогон smoke_local.py на каждый push и pull_request.
+#
+# Почему этот файл существует: владелец постановил (решение Р-5 в
+# .docs/harness/decisions.md), что ИИ мерджит PR только после зелёного CI.
+# Если workflow в репозитории нет, авто-мердж не включается вовсе — поэтому
+# проверка статуса CI (check-runs API) имеет смысл только вместе с этим файлом.
+#
+# Почему так скромно:
+#   * зависимостей у модуля нет вообще (requirements.txt намеренно пуст),
+#     поэтому pip install не нужен и шага установки здесь нет;
+#   * каждый сторонний action — это чужой код с правом читать репозиторий,
+#     поэтому используются только checkout и setup-python;
+#   * permissions: contents: read — workflow не может ничего записать обратно,
+#     даже если кто-то подменит содержимое; секреты не используются вовсе.
+
+name: tests
+
+# push ограничен main намеренно. ИИ создаёт ветки пачками; без фильтра каждый
+# коммит в ветку PR запускал бы два прогона — push и pull_request, — сжигая
+# минуты впустую. Фильтр по веткам у pull_request НЕ ставится: PR из любой
+# ветки обязан проверяться, иначе ИИ сможет открыть PR в обход CI.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# Минимальные права: только чтение репозитория, без права писать.
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    name: smoke_local.py / Python ${{ matrix.python-version }}
+    runs-on: ubuntu-latest
+
+    strategy:
+      # Одна упавшая версия не должна скрывать результат второй.
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - name: Забрать репозиторий
+        uses: actions/checkout@v4
+
+      - name: Поставить Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      # smoke_local.py поднимает локальный HTTP-сервер на 127.0.0.1, который
+      # притворяется GitHub, Telegram и провайдером нейросети, и прогоняет
+      # проверки без сети и без токенов. Ненулевой код выхода валит job.
+      - name: Прогнать проверки модуля
+        run: python smoke_local.py

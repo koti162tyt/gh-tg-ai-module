@@ -5,7 +5,16 @@
 перезапускает упавшие модули, так что это не редкий сценарий, а штатный.
 
 Формат:
-    {"version": 1, "sent": {"issue:owner/repo:12@2026-12-05T10:00:00Z": 1764...}}
+    {"version": 2,
+     "sent":   {"issue:owner/repo:12@2026-12-05T10:00:00Z": 1764...},
+     "recent": {"issue:owner/repo:12": 1764...}}
+
+sent — отпечатки (ключ + updated_at): по ним видно, что именно уже ушло.
+recent — время последнего уведомления по ключу события (без updated_at).
+Второй словарь нужен, потому что updated_at меняется при каждом касании
+issue: правка метки или новый комментарий обновляют дату, отпечаток
+становится другим, и без окна тишины одно и то же issue уходило бы в чат
+каждый тик. Ключ при этом остаётся прежним.
 
 Значение — unix-время отметки. Старые отметки вычищаются: файл не должен
 расти бесконечно на активном репозитории.
@@ -19,20 +28,32 @@ import tempfile
 import time
 from pathlib import Path
 
-STATE_VERSION = 1
+STATE_VERSION = 2
 
 # Храним отпечатки за 30 дней и не больше 2000 записей: этого хватает, чтобы
 # переживать перезапуски, и достаточно мало, чтобы файл оставался мелким.
 MAX_AGE_SECONDS = 30 * 24 * 3600
 MAX_ENTRIES = 2000
 
+# Сколько секунд после отправки событие считается «только что отправленным».
+# За это время обновления того же issue/PR копятся молча, а в чат уходит
+# одно сообщение вместо потока. 15 минут — компромисс: активное обсуждение
+# всё равно попадёт в ленту, но не по строке на каждую правку.
+DEFAULT_COOLDOWN_SECONDS = 15 * 60
+
 
 class State:
     """Набор отпечатков отправленных событий с сохранением на диск."""
 
-    def __init__(self, path: Path, sent: dict[str, int] | None = None) -> None:
+    def __init__(
+        self,
+        path: Path,
+        sent: dict[str, int] | None = None,
+        recent: dict[str, int] | None = None,
+    ) -> None:
         self.path = path
         self.sent: dict[str, int] = sent or {}
+        self.recent: dict[str, int] = recent or {}
         self.dirty = False
 
     # ---------- загрузка и сохранение ----------
@@ -65,13 +86,29 @@ class State:
         if not isinstance(sent, dict):
             return cls(path)
 
+        recent_raw = data.get("recent")
+        recent: dict[str, int] = {}
+        if isinstance(recent_raw, dict):
+            for key, value in recent_raw.items():
+                try:
+                    recent[str(key)] = int(value)
+                except (TypeError, ValueError):
+                    continue
+
         cleaned: dict[str, int] = {}
         for key, value in sent.items():
             try:
                 cleaned[str(key)] = int(value)
             except (TypeError, ValueError):
                 continue
-        return cls(path, cleaned)
+
+        state = cls(path, cleaned, recent)
+        # Чистим сразу при загрузке, а не только в save(): save() выходит
+        # раньше самой чистки, если dirty=False, и файл с просроченными
+        # записями оставался бы расти. При загрузке модуль всё равно
+        # прочитал файл целиком — подрезать его здесь ничего не стоит.
+        state.prune()
+        return state
 
     def save(self) -> None:
         """Пишет состояние атомарно: временный файл и замена.
@@ -83,7 +120,7 @@ class State:
             return
 
         self.prune()
-        payload = {"version": STATE_VERSION, "sent": self.sent}
+        payload = {"version": STATE_VERSION, "sent": self.sent, "recent": self.recent}
 
         self.path.parent.mkdir(parents=True, exist_ok=True)
         handle, temp_name = tempfile.mkstemp(
@@ -108,24 +145,52 @@ class State:
     def seen(self, fingerprint: str) -> bool:
         return fingerprint in self.sent
 
-    def mark(self, fingerprint: str) -> None:
-        self.sent[fingerprint] = int(time.time())
+    def mark(self, fingerprint: str, event_key: str = "") -> None:
+        """Помечает отпечаток отправленным.
+
+        event_key (вид issue:owner/repo:12) запоминается отдельно, чтобы
+        следующее обновление того же события можно было отличить от нового
+        события и придержать в окне тишины.
+        """
+        stamp = int(time.time())
+        self.sent[fingerprint] = stamp
+        if event_key:
+            self.recent[event_key] = stamp
         self.dirty = True
+
+    def recently_sent(self, event_key: str, cooldown: float = DEFAULT_COOLDOWN_SECONDS) -> bool:
+        """Было ли уведомление по этому событию в последние cooldown секунд.
+
+        Нужно, чтобы updated_at не превращал каждую правку issue в новое
+        сообщение: отпечаток у обновления другой, а ключ — тот же.
+        """
+        if cooldown <= 0:
+            return False
+        stamp = self.recent.get(event_key)
+        if stamp is None:
+            return False
+        return int(time.time()) - stamp < cooldown
 
     def prune(self, max_age: int = MAX_AGE_SECONDS, max_entries: int = MAX_ENTRIES) -> None:
         """Удаляет устаревшие отметки и лишние по количеству."""
-        if not self.sent:
+        if not self.sent and not self.recent:
             return
 
         threshold = int(time.time()) - max_age
         kept = {key: stamp for key, stamp in self.sent.items() if stamp >= threshold}
+        recent = {key: stamp for key, stamp in self.recent.items() if stamp >= threshold}
 
         if len(kept) > max_entries:
             newest = sorted(kept.items(), key=lambda item: item[1], reverse=True)[:max_entries]
             kept = dict(newest)
 
-        if kept != self.sent:
+        if len(recent) > max_entries:
+            newest = sorted(recent.items(), key=lambda item: item[1], reverse=True)[:max_entries]
+            recent = dict(newest)
+
+        if kept != self.sent or recent != self.recent:
             self.sent = kept
+            self.recent = recent
             self.dirty = True
 
     @property

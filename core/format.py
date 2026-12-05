@@ -43,6 +43,17 @@ def escape(text: str) -> str:
     return html.escape(text or "", quote=False)
 
 
+def escape_attr(text: str) -> str:
+    """Экранирует значение атрибута — для href.
+
+    Здесь quote=True обязателен: адрес с кавычкой внутри (`...?q="x"`)
+    закрывал атрибут раньше времени, и Telegram отвечал ошибкой разметки,
+    то есть событие вообще не доставлялось. Строка «&» в URL при этом тоже
+    не должна оставаться сырой — её ломает тот же HTML-парсер.
+    """
+    return html.escape(text or "", quote=True)
+
+
 def _short(text: str, limit: int) -> str:
     flat = " ".join((text or "").split())
     if len(flat) <= limit:
@@ -101,7 +112,7 @@ def build_message(issue: Issue, summary: str = "", advice: str = "") -> str:
         lines.append(f"💬 <b>{escape(issue.last_comment_author)}:</b> {escape(quote)}")
 
     if issue.url:
-        lines.append(f'🔗 <a href="{escape(issue.url)}">открыть в GitHub</a>')
+        lines.append(f'🔗 <a href="{escape_attr(issue.url)}">открыть в GitHub</a>')
 
     return "\n".join(line for line in lines if line is not None).strip()
 

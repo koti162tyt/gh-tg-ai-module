@@ -13,14 +13,85 @@
 
 from __future__ import annotations
 
+import re
+
 from .http import HttpError, request_json
 
 # Жёсткий лимит Telegram на текст одного сообщения.
+#
+# Считается он не в символах Python, а в единицах UTF-16: Telegram режет текст
+# по своей внутренней модели, где эмодзи и редкие символы занимают две
+# единицы. 4096 символов «🔥» — это 8192 единицы UTF-16, и такое сообщение
+# Telegram отклоняет с 400 Bad Request, хотя len() показывает 4096.
 MAX_MESSAGE_CHARS = 4096
+
+# Теги, которые Telegram понимает в parse_mode=HTML. Нужны, чтобы при делении
+# сообщения закрывать открытые теги в конце части и открывать заново в начале
+# следующей: разметка не должна «переезжать» через границу.
+_OPEN_TAG = re.compile(r"<([a-zA-Z][a-zA-Z0-9-]*)((?:[^<>\"']|\"[^\"]*\"|'[^']*')*)>")
+_CLOSE_TAG = re.compile(r"</([a-zA-Z][a-zA-Z0-9-]*)>")
+_TAG_NAME = re.compile(r"<[^>]*>|</[^>]*>")
+
+# Предохранитель для place(): каждый виток обязан продвигать раскладку, но
+# если будущая правка это сломает, лучше явная ошибка, чем зависший модуль.
+# Щедро: реально нужно не больше нескольких витков на кусок.
+_MAX_PLACE_STEPS = 200
 
 
 class TelegramError(RuntimeError):
     """Bot API вернул ok=false или сеть недоступна."""
+
+
+def utf16_len(text: str) -> int:
+    """Длина строки в единицах UTF-16 — так её считает Telegram."""
+    if not text:
+        return 0
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _slice_utf16(text: str, limit: int) -> tuple[str, str]:
+    """Делит строку по границе лимита в единицах UTF-16.
+
+    Возвращает (голову, хвост). Суррогатная пара не разрывается: символ,
+    который в UTF-16 занимает две единицы, целиком уходит в одну из частей.
+    """
+    used = 0
+    index = 0
+    for char in text:
+        width = 2 if ord(char) > 0xFFFF else 1
+        if used + width > limit:
+            break
+        used += width
+        index += 1
+    return text[:index], text[index:]
+
+
+def _tag_balance(text: str) -> list[tuple[str, str]]:
+    """Возвращает список незакрытых тегов в виде (полное открытие, имя)."""
+    stack: list[tuple[str, str]] = []
+    for match in _TAG_NAME.finditer(text):
+        raw = match.group(0)
+        if raw.startswith("</"):
+            name = raw[2:-1].strip().lower()
+            for index in range(len(stack) - 1, -1, -1):
+                if stack[index][1] == name:
+                    del stack[index:]
+                    break
+        elif raw.endswith("/>"):
+            continue
+        else:
+            opening = _OPEN_TAG.match(raw)
+            if opening:
+                stack.append((raw, opening.group(1).lower()))
+    return stack
+
+
+def _close_tags(text: str) -> str:
+    """Дописывает закрывающие теги для всех незакрытых."""
+    balance = _tag_balance(text)
+    if not balance:
+        return text
+    return text + "".join(f"</{name}>" for _, name in reversed(balance))
 
 
 class TelegramClient:
@@ -58,7 +129,19 @@ class TelegramClient:
                 "боту не хватает прав: в канале/группе он должен уметь писать сообщения"
             )
         if error.status == 429:
-            return "Telegram просит подождать: слишком много сообщений, сбавь частоту опроса"
+            # Retry-After приходит не всегда, поэтому подсказка строится так,
+            # чтобы быть полезной и без него.
+            if error.retry_after is not None:
+                wait = f"{error.retry_after:g} с"
+                return (
+                    f"Telegram просит подождать {wait}: слишком много сообщений. "
+                    "Модуль повторит отправку следующим тиком; если повторяется — "
+                    "увеличь POLL_SECONDS"
+                )
+            return (
+                "Telegram просит подождать: слишком много сообщений, сбавь частоту "
+                "опроса (POLL_SECONDS)"
+            )
         return str(error)
 
     # ---------- проверки ----------
@@ -100,71 +183,215 @@ class TelegramClient:
 
 
 def split_message(text: str, limit: int = MAX_MESSAGE_CHARS) -> list[str]:
-    """Делит сообщение на части по строкам, не разрывая HTML-теги.
+    """Делит сообщение на части, не разрывая HTML-теги и не теряя разметку.
 
-    Форматтер собирает сообщение из цельных строк, каждая из которых держит
-    свои теги закрытыми, поэтому резать по строкам безопасно. Через
-    split_message проходят и слишком длинные строки без тегов.
+    Лимит считается в единицах UTF-16 (как его считает Telegram), а не в
+    символах Python: иначе сообщение из эмодзи проходит проверку len() и
+    всё равно отклоняется сервером.
+
+    Делим по строкам; строка, которая не влезает, режется по словам. Если
+    граница приходится на открытый тег, он закрывается в конце части и
+    открывается заново в начале следующей — иначе Telegram ответит 400 на
+    «can't parse entities». Сущности (&amp;) не рвутся, потому что режем по
+    границам слов, а слово длиннее лимита (URL) уходит отдельной частью.
     """
-    if len(text) <= limit:
+    if utf16_len(text) <= limit:
         return [text]
 
     parts: list[str] = []
     current: list[str] = []
-    size = 0
+    carry: list[tuple[str, str]] = []  # теги, открытые в прошлой части
+    # Признак «в этой части есть настоящий текст, а не только перенесённый
+    # тег». Без него часть, состоящая из одного <b>, закрывалась, тег снова
+    # переносился в следующую, и place() крутился бесконечно.
+    filled = False
+
+    def body_of(items: list[str]) -> str:
+        return "\n".join(items)
+
+    def width_of(items: list[str]) -> int:
+        """Ширина готовой части: тело плюс закрывающие теги, которые допишут.
+
+        Без закрывающих тегов бюджет был неверным: часть укладывалась ровно
+        в лимит, а дописанные </b> и </i> выводили её за 4096, и Telegram
+        отклонял сообщение.
+        """
+        return utf16_len(_close_tags(body_of(items)))
+
+    def add_unit(unit: str) -> None:
+        current.append(unit)
 
     def flush() -> None:
-        nonlocal current, size
-        if current:
-            parts.append("\n".join(current))
-            current, size = [], 0
+        nonlocal current, carry, filled
+        if not current:
+            return
+        body = body_of(current)
+        # Теги, оставшиеся открытыми, переходят в следующую часть.
+        carry = _tag_balance(body)
+        parts.append(_close_tags(body))
+        current, filled = [], False
+
+    def open_carry() -> None:
+        """Повторяет в начале новой части открывающие теги предыдущей."""
+        nonlocal carry
+        if current or not carry:
+            return
+        prefix = "".join(opening for opening, _ in carry)
+        # carry очищается здесь же: тег переносится в часть ровно один раз.
+        # Иначе его повторно добавил бы следующий open_carry() после flush(),
+        # и часть с одним тегом пересоздавалась бы бесконечно.
+        carry = []
+        # Если перенос не оставляет места на текст, разметкой жертвуем:
+        # иначе прогресса не будет вовсе.
+        if width_of([prefix]) >= limit:
+            return
+        add_unit(prefix)
+
+    def fits(unit: str) -> bool:
+        return width_of(current + [unit]) <= limit
+
+    def fit_prefix(unit: str) -> tuple[str, str]:
+        """Наибольшая голова куска, которая оставляет часть в пределах лимита.
+
+        Двоичный поиск по длине: ширина части монотонно растёт с числом
+        символов, поэтому лишнего перебора нет.
+        """
+        low, high, best = 0, utf16_len(unit), 0
+        while low <= high:
+            middle = (low + high) // 2
+            head, _ = _slice_utf16(unit, middle)
+            if head and width_of(current + [head]) <= limit:
+                best = len(head)
+                low = middle + 1
+            else:
+                high = middle - 1
+        head, rest = _slice_utf16(unit, best) if best else ("", unit)
+        return head, rest
+
+    def place(unit: str) -> None:
+        """Кладёт кусок в часть, при необходимости перенося и разрезая его.
+
+        Прогресс гарантирован: на каждом витке либо кусок целиком попадает в
+        часть, либо закрывается часть с настоящим текстом, либо кусок
+        укорачивается. Счётчик шагов — страховка от будущих правок: лучше
+        явная ошибка, чем зависший модуль.
+        """
+        nonlocal current, filled, carry
+        steps = 0
+        while True:
+            steps += 1
+            if steps > _MAX_PLACE_STEPS:
+                raise RuntimeError(
+                    "split_message: не удалось разложить фрагмент за "
+                    f"{_MAX_PLACE_STEPS} шагов (лимит {limit}, длина куска "
+                    f"{utf16_len(unit)}) — это ошибка в делении сообщения"
+                )
+
+            open_carry()
+            if fits(unit):
+                add_unit(unit)
+                filled = True
+                return
+
+            # Кусок не влезает. Если в части есть настоящий текст — закрываем
+            # её и пробуем снова в новой части.
+            if filled:
+                flush()
+                continue
+
+            # В части только перенесённый тег (или она пуста), а кусок всё
+            # равно не влезает: режем его. Это виток, который реально
+            # укорачивает кусок, поэтому цикл конечен.
+            head, rest = fit_prefix(unit)
+            if not head:
+                # Даже один символ не помещается — отказываемся от разметки
+                # и начинаем часть с чистого листа.
+                if current:
+                    current, carry = [], []
+                    continue
+                # Совсем вырожденный случай (лимит меньше одного символа):
+                # кладём кусок как есть, иначе прогресса не будет.
+                add_unit(unit)
+                filled = True
+                return
+            add_unit(head)
+            filled = True
+            if not rest:
+                return
+            flush()
+            unit = rest
 
     for line in text.split("\n"):
-        addition = len(line) + (1 if current else 0)
-        if size + addition <= limit:
-            current.append(line)
-            size += addition
+        if utf16_len(line) <= limit:
+            place(line)
             continue
-
-        # Строка не влезает в текущую часть — закрываем её и начинаем новую.
-        flush()
-
-        if len(line) <= limit:
-            current.append(line)
-            size = len(line)
-            continue
-
-        # Одна строка длиннее лимита: такая может появиться только в тексте
-        # без разметки (тело issue). Режем по словам.
+        # Строка длиннее лимита: режем её на куски по словам и тегам.
         for chunk in _split_long_line(line, limit):
-            if len(chunk) < limit and size + len(chunk) + 1 <= limit:
-                current.append(chunk)
-                size += len(chunk) + (1 if size else 0)
-            else:
-                flush()
-                current.append(chunk)
-                size = len(chunk)
+            place(chunk)
 
     flush()
     return parts or [""]
 
 
+def _line_atoms(line: str) -> list[tuple[str, str]]:
+    """Делит строку на атомарные куски: (разделитель, кусок).
+
+    HTML-тег — неделимый атом. Иначе строка `<a href="...">` разъезжалась по
+    двум частям между `<a` и `href`, получалась порванная разметка, и
+    Telegram отклонял такое сообщение целиком (400 «can't parse entities»).
+    Разделитель — пробел перед куском или пустая строка: он хранится
+    отдельно, чтобы текст части не потерял и не приобрёл пробелы.
+    """
+    atoms: list[tuple[str, str]] = []
+    position = 0
+
+    def add_text(chunk: str, glue: str) -> None:
+        words = chunk.split(" ")
+        for index, word in enumerate(words):
+            if not word:
+                continue
+            prefix = glue if index == 0 else " "
+            atoms.append((prefix, word))
+
+    for match in _TAG_NAME.finditer(line):
+        if match.start() > position:
+            head = line[position:match.start()]
+            add_text(head, "" if not atoms else (" " if head.startswith(" ") else ""))
+        atoms.append(("", match.group(0)))
+        position = match.end()
+
+    if position < len(line):
+        tail = line[position:]
+        add_text(tail, "" if not atoms else (" " if tail.startswith(" ") else ""))
+    return atoms
+
+
 def _split_long_line(line: str, limit: int) -> list[str]:
+    """Режет одну слишком длинную строку на части, считая в UTF-16.
+
+    Теги остаются целыми, слова не разрываются. Слово длиннее лимита (URL)
+    режется принудительно, но по границе символа, а не суррогатной пары.
+    """
     chunks: list[str] = []
-    words = line.split(" ")
     buffer = ""
-    for word in words:
-        candidate = f"{buffer} {word}".strip() if buffer else word
-        if len(candidate) <= limit:
+    for glue, piece in _line_atoms(line):
+        if not buffer:
+            candidate = piece
+        else:
+            candidate = f"{buffer}{glue or ' '}{piece}"
+        if utf16_len(candidate) <= limit:
             buffer = candidate
             continue
+
         if buffer:
             chunks.append(buffer)
-        # Одно слово длиннее лимита (URL) — режем принудительно.
-        while len(word) > limit:
-            chunks.append(word[:limit])
-            word = word[limit:]
-        buffer = word
+        # Кусить длиннее лимита (URL без пробелов) — режем принудительно.
+        while utf16_len(piece) > limit:
+            head, piece = _slice_utf16(piece, limit)
+            if not head:  # страховка от бесконечного цикла
+                break
+            chunks.append(head)
+        buffer = piece
     if buffer:
         chunks.append(buffer)
     return chunks

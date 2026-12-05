@@ -151,6 +151,14 @@ class Worker:
             if self.state.seen(event.fingerprint):
                 self.skipped += 1
                 continue
+            # Отпечаток у обновлённого issue другой (в нём updated_at), поэтому
+            # одна и та же заявка с новой правкой выглядела бы новым событием.
+            # Окно тишины по ключу события гасит такие повторы.
+            if self.state.recently_sent(event.key):
+                self.skipped += 1
+                if self.settings.log_level == "debug":
+                    self.log(f"debug: {event.heading} в окне тишины, не отправляю")
+                continue
             fresh.append(event)
 
         # Первый опрос при пустой истории: запоминаем всё, что уже есть, но
@@ -230,7 +238,7 @@ class Worker:
             self.log(f"отправка не удалась для {event.heading}: {error}")
             return
 
-        self.state.mark(event.fingerprint)
+        self.state.mark(event.fingerprint, event.key)
         self.sent += 1
         self.log(f"отправлено: {event.heading} — {event.short_title[:60]} (частей: {parts})")
 

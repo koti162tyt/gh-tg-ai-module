@@ -98,15 +98,35 @@ class AIClient:
         except HttpError as error:
             raise AIError(self._explain(error)) from error
 
+        # Ответ обязан быть объектом: OpenAI-совместимые прокси и заглушки
+        # иногда отдают список. Без этой проверки из complete() вылетал бы
+        # AttributeError мимо `except AIError` в worker, и одно кривое
+        # событие убивало весь тик.
+        if not isinstance(data, dict):
+            raise AIError(
+                f"ответ провайдера не объект, а {type(data).__name__}: "
+                f"{json.dumps(data, ensure_ascii=False)[:200]}"
+            )
+
         choices = data.get("choices") or []
-        if not choices:
+        if not isinstance(choices, list) or not choices:
             raise AIError(
                 f"ответ без choices: {json.dumps(data, ensure_ascii=False)[:300]}"
             )
-        message = choices[0].get("message") or {}
-        content = str(message.get("content") or "").strip()
+
+        first = choices[0] if isinstance(choices[0], dict) else {}
+        message = first.get("message") or {}
+        if not isinstance(message, dict):
+            message = {}
+
+        content = _content_text(message.get("content")).strip()
         if not content:
-            raise AIError("модель вернула пустой ответ")
+            # Пустая строка — не повод ронять модуль, но и не повод отправлять
+            # пустое уведомление: форматтер возьмёт данные GitHub.
+            reason = first.get("finish_reason") or "не указана"
+            raise AIError(
+                f"модель вернула пустой ответ (finish_reason: {reason})"
+            )
         return content
 
     @staticmethod
@@ -119,6 +139,11 @@ class AIClient:
                 "каталог с /chat/completions) и AI_MODEL"
             )
         if error.status == 429:
+            if error.retry_after is not None:
+                return (
+                    f"провайдер упёрся в лимит запросов или квоту (HTTP 429), "
+                    f"ждать {error.retry_after:g} с"
+                )
             return "провайдер упёрся в лимит запросов или квоту (HTTP 429)"
         if error.status == 0:
             return f"провайдер недоступен: {error.body[:200]}"
@@ -169,6 +194,36 @@ def build_user_prompt(issue: Issue, language: str = "ru") -> str:
     lines.append(f"Ссылка: {issue.url}")
     lines.append(f"Язык ответа: {language}")
     return "\n".join(lines)
+
+
+def _content_text(content: object) -> str:
+    """Приводит поле content к тексту.
+
+    По спецификации OpenAI это строка, но провайдеры и прокси отдают ещё и
+    список частей: [{"type": "text", "text": "..."}]. Без разбора такого
+    ответа str() дал бы питоновский repr списка, и в Telegram уехало бы
+    «[{'type': 'text', ...}]» вместо сводки.
+    """
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        pieces: list[str] = []
+        for part in content:
+            if isinstance(part, str):
+                pieces.append(part)
+            elif isinstance(part, dict):
+                text = part.get("text")
+                if isinstance(text, str):
+                    pieces.append(text)
+                elif isinstance(text, dict):
+                    # Anthropic-подобная форма: {"text": {"value": "..."}}
+                    value = text.get("value")
+                    if isinstance(value, str):
+                        pieces.append(value)
+        return " ".join(piece for piece in pieces if piece).strip()
+    if content is None:
+        return ""
+    return str(content)
 
 
 def parse_summary(text: str) -> tuple[str, str]:

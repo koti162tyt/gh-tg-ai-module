@@ -162,6 +162,54 @@ def serve() -> ThreadingHTTPServer:
     return server
 
 
+class StubHandler(BaseHTTPRequestHandler):
+    """Общая основа для узких заглушек отдельных сценариев.
+
+    Нужна, чтобы проверять редкие ответы (5xx, 429 с Retry-After, не-JSON),
+    не усложняя основной Handler и не мешая сквозному прогону.
+    """
+
+    counters: dict[str, int] = {}
+
+    def log_message(self, *args) -> None:
+        pass
+
+    def _json(self, payload, status: int = 200, headers: dict | None = None) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _raw(self, body: bytes, status: int = 200) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _drain(self) -> None:
+        length = int(self.headers.get("Content-Length") or 0)
+        if length:
+            self.rfile.read(length)
+
+    def _count(self, key: str) -> int:
+        type(self).counters[key] = type(self).counters.get(key, 0) + 1
+        return type(self).counters[key]
+
+
+def serve_stub(handler: type) -> str:
+    """Поднимает заглушку и возвращает её базовый URL."""
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    handler.counters = {}
+    host, port = server.server_address
+    return f"http://{host}:{port}"
+
+
 # ============================================================
 # Проверки чистых функций
 # ============================================================
@@ -419,6 +467,392 @@ def test_missing_env() -> None:
             os.environ[name] = value
 
 
+def test_http_fixes() -> None:
+    """Проверки исправлений в core/http.py.
+
+    Каждая ловит конкретный дефект: утечку токена в лог, платный повтор POST,
+    потерю Retry-After и не-JSON ответ, который раньше вылетал мимо
+    `except HttpError`.
+    """
+    from core.ai import AIClient, AIError
+    from core.http import HttpError, redact_url, request_json
+    from core.telegram import TelegramClient, TelegramError
+
+    print("\n[17] HTTP: секреты, повторы и не-JSON ответ")
+
+    # 1. Токен бота живёт в пути URL и раньше попадал в текст ошибки целиком.
+    masked = redact_url("https://api.telegram.org/bot123456:SECRET-TOKEN/sendMessage")
+    check(
+        "токен в пути URL замаскирован",
+        "SECRET-TOKEN" not in masked and "/bot***" in masked,
+        masked,
+    )
+    masked_query = redact_url("https://api.example.com/v1?token=abc123&x=1")
+    check("секрет в query замаскирован", "abc123" not in masked_query, masked_query)
+
+    # 2. POST не повторяется: повтор sendMessage отправил бы сообщение дважды.
+    class Post500(StubHandler):
+        def do_POST(self) -> None:
+            self._drain()
+            self._count("post")
+            self._json({"ok": False, "description": "Internal"}, 500)
+
+    base = serve_stub(Post500)
+    telegram = TelegramClient("123456:SECRET-TOKEN-VALUE", "-100", base)
+    error_text = ""
+    try:
+        telegram.send_html("привет")
+    except TelegramError as error:
+        error_text = str(error)
+    check("POST на 5xx выполнен один раз", Post500.counters.get("post") == 1, str(Post500.counters))
+    check("токен не утёк в текст ошибки", "SECRET-TOKEN-VALUE" not in error_text, error_text[:120])
+
+    # 3. Модель тоже POST: каждый повтор — это списанные токены заново.
+    class AI500(StubHandler):
+        def do_POST(self) -> None:
+            self._drain()
+            self._count("ai")
+            self._json({"error": {"message": "boom"}}, 500)
+
+    ai_base = serve_stub(AI500)
+    try:
+        AIClient("key", ai_base, "model").complete([{"role": "user", "content": "x"}])
+    except AIError:
+        pass
+    check(
+        "повтора платного запроса к модели нет",
+        AI500.counters.get("ai") == 1,
+        str(AI500.counters),
+    )
+
+    # 4. GET повторять безопасно — он должен повторяться и дальше.
+    class Get503(StubHandler):
+        def do_GET(self) -> None:
+            self._count("get")
+            self._json({"message": "unavailable"}, 503)
+
+    get_base = serve_stub(Get503)
+    try:
+        request_json("GET", get_base + "/repos/o/r/issues", timeout=5)
+    except HttpError as error:
+        check("GET на 5xx повторён", Get503.counters.get("get") == 3, str(Get503.counters))
+        check("после повторов отдан 503", error.status == 503, str(error.status))
+
+    # 5. 429: Retry-After доходит до вызывающего кода, а не теряется.
+    class TooMany(StubHandler):
+        def do_POST(self) -> None:
+            self._drain()
+            self._json({"ok": False, "description": "Too Many"}, 429, {"Retry-After": "7"})
+
+    limit_base = serve_stub(TooMany)
+    try:
+        TelegramClient("1:token", "-100", limit_base).send_html("привет")
+    except TelegramError as error:
+        check("Retry-After виден в подсказке 429", "7" in str(error), str(error)[:120])
+    else:
+        check("Retry-After виден в подсказке 429", False, "исключения не было")
+
+    # 6. 200 с не-JSON телом (прокси, место захвата порта) — это HttpError,
+    #    иначе JSONDecodeError пролетал мимо всех обработчиков.
+    class Html200(StubHandler):
+        def do_GET(self) -> None:
+            self._raw(b"<html>proxy authentication required</html>", 200)
+
+    html_base = serve_stub(Html200)
+    try:
+        request_json("GET", html_base + "/x", timeout=5)
+    except HttpError as error:
+        check(
+            "не-JSON ответ стал HttpError",
+            "не является JSON" in str(error),
+            str(error)[:120],
+        )
+    except Exception as error:  # noqa: BLE001 — ловим именно регрессию типа
+        check("не-JSON ответ стал HttpError", False, f"{type(error).__name__}: {error}")
+    else:
+        check("не-JSON ответ стал HttpError", False, "исключения не было")
+
+    # 7. Пустое тело 204 — не ошибка.
+    class NoContent(StubHandler):
+        def do_GET(self) -> None:
+            self.send_response(204)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    empty_base = serve_stub(NoContent)
+    check("пустое тело читается как {}", request_json("GET", empty_base + "/x", timeout=5) == {})
+
+
+def test_ai_shape_fixes() -> None:
+    """Ответ модели неожиданной формы не должен ронять тик."""
+    from core.ai import AIClient, AIError, _content_text
+
+    print("\n[18] ответ модели: форма и пустота")
+
+    # content списком частей — формат, который отдают некоторые провайдеры.
+    parts = [{"type": "text", "text": "КРАТКО: всё"}, {"type": "text", "text": "хорошо"}]
+    check(
+        "content списком частей разобран",
+        _content_text(parts) == "КРАТКО: всё хорошо",
+        _content_text(parts),
+    )
+    check("content строкой не испорчен", _content_text("просто текст") == "просто текст")
+    check("content None даёт пустую строку", _content_text(None) == "")
+
+    class ListResponse(StubHandler):
+        def do_POST(self) -> None:
+            self._drain()
+            self._json([{"choices": []}])
+
+    base = serve_stub(ListResponse)
+    try:
+        AIClient("key", base, "model").complete([{"role": "user", "content": "x"}])
+    except AIError as error:
+        check("ответ-список отклонён как AIError", "не объект" in str(error), str(error)[:120])
+    except Exception as error:  # noqa: BLE001
+        check(
+            "ответ-список отклонён как AIError",
+            False,
+            f"{type(error).__name__} пролетел бы мимо worker",
+        )
+    else:
+        check("ответ-список отклонён как AIError", False, "исключения не было")
+
+    class EmptyContent(StubHandler):
+        def do_POST(self) -> None:
+            self._drain()
+            self._json({"choices": [{"message": {"content": ""}, "finish_reason": "length"}]})
+
+    empty_base = serve_stub(EmptyContent)
+    try:
+        AIClient("key", empty_base, "model").complete([{"role": "user", "content": "x"}])
+    except AIError as error:
+        check("пустой ответ назван внятно", "пустой ответ" in str(error), str(error)[:120])
+        check("причина обрезки показана", "length" in str(error), str(error)[:120])
+
+    class NullMessage(StubHandler):
+        def do_POST(self) -> None:
+            self._drain()
+            self._json({"choices": [{"message": None}]})
+
+    null_base = serve_stub(NullMessage)
+    try:
+        AIClient("key", null_base, "model").complete([{"role": "user", "content": "x"}])
+    except AIError:
+        check("message=None даёт AIError, а не TypeError", True)
+    except Exception as error:  # noqa: BLE001
+        check(
+            "message=None даёт AIError, а не TypeError",
+            False,
+            f"{type(error).__name__}: {error}",
+        )
+
+
+def test_split_fixes() -> None:
+    """split_message: лимит в UTF-16 и перенос разметки через границу."""
+    from core.telegram import MAX_MESSAGE_CHARS, split_message, utf16_len
+
+    print("\n[19] деление сообщения: UTF-16 и разметка")
+
+    # Telegram считает длину в единицах UTF-16, а len() — в символах.
+    emoji = "🔥" * 3000
+    check("эмодзи считаются по UTF-16", utf16_len(emoji) == 6000, str(utf16_len(emoji)))
+    emoji_parts = split_message(emoji)
+    check("эмодзи-сообщение поделено", len(emoji_parts) > 1, str(len(emoji_parts)))
+    check(
+        "каждая часть в лимите UTF-16",
+        all(utf16_len(part) <= MAX_MESSAGE_CHARS for part in emoji_parts),
+        str([utf16_len(part) for part in emoji_parts][:4]),
+    )
+    check(
+        "суррогатная пара не разорвана",
+        all(not part.endswith("\ud83d") for part in emoji_parts),
+    )
+
+    # Открытый тег на границе раньше уезжал в часть без закрытия.
+    long_tagged = ("слово " * 40) + "<b>" + ("текст " * 60) + "</b>" + (" хвост" * 10)
+    tagged_parts = split_message(long_tagged, limit=200)
+    check("тегированное сообщение поделено", len(tagged_parts) > 1, str(len(tagged_parts)))
+    check(
+        "в каждой части теги сбалансированы",
+        all(part.count("<b>") == part.count("</b>") for part in tagged_parts),
+        str([(p.count("<b>"), p.count("</b>")) for p in tagged_parts]),
+    )
+
+    # Ссылка на границе: часть не должна начинаться с «хвоста» href.
+    link_text = ("x " * 95) + '<a href="https://github.com/o/r/issues/1">открыть</a>'
+    link_parts = split_message(link_text, limit=200)
+    check(
+        "нет части с закрытым </a> без открытия",
+        all(not (part.count("</a>") > part.count("<a ")) for part in link_parts),
+        str([p[:40] for p in link_parts]),
+    )
+
+    # Сущность &amp; не должна разъезжаться по двум частям.
+    entity_text = ("abc " * 45) + "&amp;" + (" def" * 45)
+    entity_parts = split_message(entity_text, limit=200)
+    check(
+        "HTML-сущность не разорвана",
+        all("&am" not in part or "&amp;" in part for part in entity_parts),
+        "",
+    )
+
+    # Главная страховка от регресса: деление обязано завершаться и давать
+    # обозримое число частей. Раньше часть из одного перенесённого тега
+    # пересоздавалась бесконечно, и прогон зависал именно на этом разделе.
+    # Жёсткий предел числа частей превращает такое зависание в падение теста.
+    bounded_cases = [
+        ("пять тысяч символов", "слово " * 800),
+        ("пять тысяч без пробелов", "a" * 5000),
+        ("строка из тегов", ("<b>" + "слово " * 40 + "</b>") * 30),
+        ("вложенные теги", "<b><i>" + ("текст " * 400) + "</i></b>"),
+        ("эмодзи", "🔥" * 2500),
+        ("одно слово с тегом", "<b>" + "a" * 5000 + "</b>"),
+    ]
+    for name, sample in bounded_cases:
+        result = split_message(sample, limit=4096)
+        check(
+            f"число частей ограничено: {name}",
+            len(result) <= 50,
+            f"частей {len(result)}",
+        )
+        widest = max((utf16_len(part) for part in result), default=0)
+        check(
+            f"все части в лимите: {name}",
+            widest <= 4096,
+            f"широкейшая часть {widest}",
+        )
+
+
+def test_state_fixes(state_dir: Path) -> None:
+    """Состояние: чистка при загрузке и окно тишины по ключу события."""
+    import time as clock
+
+    from core.github import Issue
+    from core.state import MAX_AGE_SECONDS, State
+
+    print("\n[20] состояние: чистка и окно тишины")
+
+    # Просроченные записи должны исчезнуть уже при загрузке: save() выходил
+    # раньше чистки, если dirty=False, и файл рос.
+    stale_path = state_dir / "stale.json"
+    old = int(clock.time()) - MAX_AGE_SECONDS - 1000
+    stale_path.write_text(
+        json.dumps({"version": 1, "sent": {f"issue:o/r:{i}@old": old for i in range(50)}}),
+        encoding="utf-8",
+    )
+    stale = State.load(stale_path)
+    check("просроченные записи вычищены при загрузке", stale.size == 0, str(stale.size))
+    check("чистка помечает состояние к записи", stale.dirty is True)
+    stale.save()
+    check(
+        "чистка доехала до файла",
+        State.load(stale_path).size == 0,
+        str(State.load(stale_path).size),
+    )
+
+    # Окно тишины: обновление того же issue не должно слать новое сообщение.
+    cooldown_path = state_dir / "cooldown.json"
+    state = State.load(cooldown_path)
+    original = Issue(
+        kind="issue",
+        repo="owner/repo",
+        number=11,
+        title="Заявка",
+        url="https://github.com/owner/repo/issues/11",
+        author="alice",
+        updated_at="2026-12-05T10:00:00Z",
+    )
+    updated = Issue(
+        kind="issue",
+        repo="owner/repo",
+        number=11,
+        title="Заявка",
+        url="https://github.com/owner/repo/issues/11",
+        author="alice",
+        updated_at="2026-12-05T10:05:00Z",
+    )
+    check("у обновления другой отпечаток", original.fingerprint != updated.fingerprint)
+    check("у обновления тот же ключ", original.key == updated.key)
+
+    state.mark(original.fingerprint, original.key)
+    check("сразу после отправки — окно тишины", state.recently_sent(original.key) is True)
+    check("обновление гасится окном тишины", state.recently_sent(updated.key) is True)
+    check("чужое событие не в окне", state.recently_sent("issue:owner/repo:99") is False)
+    check(
+        "с нулевым окном тишины отправка не блокируется",
+        state.recently_sent(original.key, 0) is False,
+    )
+
+    state.mark(updated.fingerprint, updated.key)
+    state.save()
+    reloaded = State.load(cooldown_path)
+    check("окно тишины переживает перезапуск", reloaded.recently_sent(original.key) is True)
+    check("версия файла состояния обновлена", reloaded.size == 2, str(reloaded.size))
+
+
+def test_format_fixes() -> None:
+    """href с кавычкой раньше ломал разметку и событие не доставлялось."""
+    from core.format import build_message, escape_attr
+    from core.github import Issue
+
+    print("\n[21] ссылка с кавычкой в URL")
+
+    check(
+        "кавычка в атрибуте экранирована",
+        escape_attr('a"b') == "a&quot;b",
+        escape_attr('a"b'),
+    )
+    tricky = Issue(
+        kind="issue",
+        repo="owner/repo",
+        number=12,
+        title="Заявка",
+        url='https://github.com/owner/repo/issues/12?q="x"&y=1',
+        author="alice",
+        updated_at="2026-12-05T10:00:00Z",
+    )
+    message = build_message(tricky, "суть", "совет")
+    check(
+        "кавычка не закрывает href раньше времени",
+        'href="https://github.com/owner/repo/issues/12?q=&quot;x&quot;&amp;y=1"' in message,
+        message.splitlines()[-1],
+    )
+    check("атрибут не разорван кавычкой", message.count('"') % 2 == 0, str(message.count('"')))
+
+
+def test_bot_log_levels() -> None:
+    """LOG_LEVEL=warning раньше не отключал info — порог падал в значение по умолчанию."""
+    import io
+    from contextlib import redirect_stdout
+
+    import bot
+
+    print("\n[22] уровни логирования bot.py")
+
+    saved = os.environ.get("LOG_LEVEL")
+
+    def printed(level_value: str, message_level: str) -> bool:
+        os.environ["LOG_LEVEL"] = level_value
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):
+            bot.log("сообщение", message_level)
+        return bool(buffer.getvalue().strip())
+
+    try:
+        check("warning отключает info", printed("warning", "info") is False)
+        check("warning пропускает warn", printed("warning", "warn") is True)
+        check("warn отключает info", printed("warn", "info") is False)
+        check("info пропускает info", printed("info", "info") is True)
+        check("debug прячется при info", printed("info", "debug") is False)
+        check("debug виден при debug", printed("debug", "debug") is True)
+    finally:
+        if saved is None:
+            os.environ.pop("LOG_LEVEL", None)
+        else:
+            os.environ["LOG_LEVEL"] = saved
+
+
 # ============================================================
 # Запуск
 # ============================================================
@@ -456,6 +890,12 @@ def main() -> int:
         test_config_parsing()
         test_end_to_end(base, temp_dir)
         test_missing_env()
+        test_http_fixes()
+        test_ai_shape_fixes()
+        test_split_fixes()
+        test_state_fixes(temp_dir)
+        test_format_fixes()
+        test_bot_log_levels()
     finally:
         server.shutdown()
         server.server_close()

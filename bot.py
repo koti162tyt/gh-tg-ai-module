@@ -43,6 +43,13 @@ EXIT_FAILED = 1
 # Уровни логирования по убыванию подробности.
 _LEVELS = {"debug": 0, "info": 1, "warn": 2}
 
+# Синоним, который люди пишут в LOG_LEVEL по привычке к стандартному logging.
+# core.config его уже понимает и приводит к "warn", но bot.log читает
+# окружение независимо и до этого приведения не видел: "warning" попадал в
+# _LEVELS.get(..., 1) как неизвестное значение, то есть в порог info, и
+# уровень warn ничего не отключал.
+_ALIASES = {"warning": "warn"}
+
 
 def log(message: str, level: str = "info") -> None:
     """Единая точка логирования: stdout + flush, иначе панель не увидит сразу.
@@ -50,7 +57,9 @@ def log(message: str, level: str = "info") -> None:
     Уровень передаётся явно, потому что реальный порог известен только после
     чтения настроек: до этого пишем всё, кроме debug.
     """
-    threshold = _LEVELS.get(os.getenv("LOG_LEVEL", "info").lower(), 1)
+    raw = os.getenv("LOG_LEVEL", "info").strip().lower()
+    raw = _ALIASES.get(raw, raw)
+    threshold = _LEVELS.get(raw, 1)
     if _LEVELS.get(level, 1) < threshold:
         return
     print(f"[gh-tg-ai] {message}", flush=True)

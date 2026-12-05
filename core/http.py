@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -22,22 +23,57 @@ DEFAULT_TIMEOUT = 30.0
 RETRY_STATUSES = (429, 500, 502, 503, 504)
 MAX_ATTEMPTS = 3
 
+# Повторять имеет смысл только идемпотентные запросы. POST в Telegram
+# (sendMessage) и в модель (chat/completions) повторить безопасно нельзя:
+# первый может отправить сообщение дважды, второй — второй раз списать
+# токены за уже полученный ответ. Такие запросы делаются один раз, а
+# повтором занимается следующий тик worker.
+IDEMPOTENT_METHODS = ("GET", "HEAD", "OPTIONS")
+
+# Токен бота живёт прямо в пути URL: api.telegram.org/bot<token>/sendMessage.
+# Тот же URL попадает в текст HttpError, а оттуда — в лог панели. Поэтому
+# перед показом адрес обезличивается: токен в логе бесполезен для чужого,
+# но остаётся видно, к какому хосту и методу шёл запрос.
+_BOT_TOKEN_IN_PATH = re.compile(r"(/bot)[^/?#]+", re.IGNORECASE)
+_SECRET_QUERY = re.compile(
+    r"((?:^|[?&])(?:token|access_token|api_key|apikey|key|secret)=)[^&]*",
+    re.IGNORECASE,
+)
+
+
+def redact_url(url: str) -> str:
+    """Убирает секреты из адреса, чтобы он был безопасен для лога."""
+    cleaned = _BOT_TOKEN_IN_PATH.sub(r"\1***", url or "")
+    return _SECRET_QUERY.sub(r"\g<1>***", cleaned)
+
 
 class HttpError(RuntimeError):
     """Сервис ответил ошибкой или сеть недоступна.
 
-    status == 0 означает, что ответа не было вовсе (таймаут, обрыв, DNS).
+    status == 0 означает, что ответа не было вовсе (таймаут, обрыв, DNS)
+    либо ответ пришёл, но разобрать его не удалось.
+
+    retry_after — сколько секунд просил подождать сервер (заголовок
+    Retry-After), либо None. Без него вызывающий код не может отличить
+    «подожди 30 секунд» от «подожди сколько получится».
     """
 
-    def __init__(self, url: str, status: int, body: str) -> None:
-        self.url = url
+    def __init__(
+        self,
+        url: str,
+        status: int,
+        body: str,
+        retry_after: float | None = None,
+    ) -> None:
+        self.url = redact_url(url)
         self.status = status
         self.body = body
+        self.retry_after = retry_after
         short = " ".join(body.strip().split())[:300]
         if status:
-            message = f"HTTP {status} от {url}: {short}"
+            message = f"HTTP {status} от {self.url}: {short}"
         else:
-            message = f"нет ответа от {url}: {short}"
+            message = f"нет ответа от {self.url}: {short}"
         super().__init__(message)
 
 
@@ -52,6 +88,21 @@ def _retry_delay(error: urllib.error.HTTPError, attempt: int) -> float:
     return 1.5 * (attempt + 1)
 
 
+def _retry_after_header(error: urllib.error.HTTPError) -> float | None:
+    """Достаёт Retry-After из ответа, даже если повторять запрос нельзя.
+
+    Значение уходит в HttpError: при 429 именно оно говорит, сколько ждать
+    до следующей попытки, а без него остаётся только гадать.
+    """
+    header = error.headers.get("Retry-After") if error.headers else None
+    if not header:
+        return None
+    try:
+        return max(0.0, float(header))
+    except ValueError:
+        return None
+
+
 def request_json(
     method: str,
     url: str,
@@ -64,6 +115,12 @@ def request_json(
 ):
     """Выполняет запрос и возвращает разобранный JSON (или текст при raw=True).
 
+    Повторяются только идемпотентные методы (GET/HEAD/OPTIONS) на 429/5xx.
+    POST выполняется ровно один раз: повтор sendMessage отправил бы
+    сообщение дважды, а повтор chat/completions списал бы токены дважды.
+    Не помеченное событие worker отправит следующим тиком — это и есть
+    безопасный повтор.
+
     Args:
         method: GET, POST, PATCH или DELETE.
         url: полный адрес; параметры из params добавляются к строке запроса.
@@ -72,6 +129,9 @@ def request_json(
         payload: тело запроса, сериализуется в JSON.
         timeout: таймаут сокета в секундах.
         raw: вернуть текст ответа вместо разбора JSON (нужно для проверок).
+
+    Raises:
+        HttpError: на любой HTTP-ошибке, обрыве сети или не-JSON ответе.
     """
     if params:
         query = urllib.parse.urlencode(
@@ -91,24 +151,49 @@ def request_json(
     request_headers.setdefault("User-Agent", "gh-tg-ai-module/1.0")
 
     last_error: HttpError | None = None
-    for attempt in range(MAX_ATTEMPTS):
+    attempt_limit = MAX_ATTEMPTS if method.upper() in IDEMPOTENT_METHODS else 1
+    for attempt in range(attempt_limit):
         request = urllib.request.Request(
             url, data=body, headers=request_headers, method=method.upper()
         )
         try:
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 text = response.read().decode("utf-8", errors="replace")
-                return text if raw else json.loads(text or "{}")
+                if raw:
+                    return text
+                # Пустое тело — это не ошибка: DELETE и часть методов GitHub
+                # отвечают 204 без содержимого.
+                if not text.strip():
+                    return {}
+                try:
+                    return json.loads(text)
+                except json.JSONDecodeError as error:
+                    # 200 с не-JSON — типичный ответ прокси, captive portal
+                    # или страницы ошибки вместо API. Без этой ветки наружу
+                    # улетал бы JSONDecodeError мимо всех except HttpError,
+                    # и модуль падал бы с голым traceback.
+                    raise HttpError(
+                        url,
+                        response.status or 200,
+                        f"ответ не является JSON: {text[:200]}",
+                    ) from error
         except urllib.error.HTTPError as error:
+            # Тело читается ровно один раз: повторный read() вернул бы пустую
+            # строку, и настоящая причина ошибки потерялась бы.
             text = error.read().decode("utf-8", errors="replace")
-            last_error = HttpError(url, error.code, text)
-            if error.code in RETRY_STATUSES and attempt + 1 < MAX_ATTEMPTS:
+            last_error = HttpError(
+                url, error.code, text, _retry_after_header(error)
+            )
+            if (
+                error.code in RETRY_STATUSES
+                and attempt + 1 < attempt_limit
+            ):
                 time.sleep(_retry_delay(error, attempt))
                 continue
             raise last_error from error
         except (urllib.error.URLError, TimeoutError, OSError) as error:
             last_error = HttpError(url, 0, str(error))
-            if attempt + 1 < MAX_ATTEMPTS:
+            if attempt + 1 < attempt_limit:
                 time.sleep(1.5 * (attempt + 1))
                 continue
             raise last_error from error
