@@ -149,13 +149,20 @@ def _repos(raw: str, name: str = "GITHUB_REPOS") -> tuple[str, ...]:
     return tuple(repos)
 
 
-def _github_repos() -> tuple[str, ...]:
+def _github_repos(discover: bool = False) -> tuple[str, ...]:
     """Собирает список репозиториев, уважая старую одиночную переменную.
 
     GITHUB_REPOS — новый список. GITHUB_REPO (единственное число) остаётся
     ради уже настроенных установок: он работает как список из одного. Если
     заданы обе, побеждает новый список, а старый игнорируется молча — иначе
     нельзя было бы перейти на новый формат, не удалив старую переменную.
+
+    Решение владельца: **список главный, всё — только если списка нет.**
+    Заданный список — это ограничение, за чем модуль следит: обнаружение его
+    не дополняет. Пустой список допустим только при разрешённом обнаружении
+    (GITHUB_DISCOVER=true), и тогда репозитории приходят из /user/repos.
+    Без списка и без обнаружения — ошибка, иначе модуль молча ничего бы не
+    опрашивал.
     """
     listed = _text("GITHUB_REPOS")
     if listed:
@@ -170,9 +177,14 @@ def _github_repos() -> tuple[str, ...]:
     if single:
         return (_repo(single),)
 
+    if discover:
+        # Осознанный режим «все доступные репозитории»: список придёт из API.
+        return ()
+
     raise ConfigError(
         "не задана переменная GITHUB_REPO — репозиторий в виде owner/repo. "
-        "Для нескольких репозиториев используй GITHUB_REPOS (список через запятую)"
+        "Для нескольких репозиториев используй GITHUB_REPOS (список через запятую), "
+        "а чтобы работать со всеми доступными — GITHUB_DISCOVER=true без списка"
     )
 
 
@@ -228,6 +240,9 @@ class Settings:
     github_api_url: str
     github_events: tuple[str, ...]
     github_send_history: bool
+    # Разрешает режим «все доступные репозитории», но ТОЛЬКО когда
+    # github_repos пуст. При непустом списке ни на что не влияет.
+    github_discover: bool
     github_fetch_limit: int
 
     # Провайдер нейросети
@@ -269,7 +284,10 @@ class Settings:
             "TELEGRAM_CHAT_ID", "id канала или группы, куда слать уведомления (например, -1001234567890)"
         )
         github_token = _required("GITHUB_TOKEN", "personal access token с доступом к репозиторию")
-        github_repos = _github_repos()
+        # Автообнаружение читаем ДО списка: при включённом обнаружении пустой
+        # список — это «все доступные репозитории», а не ошибка настройки.
+        github_discover = _flag("GITHUB_DISCOVER", True)
+        github_repos = _github_repos(discover=github_discover)
 
         # Для локальной модели ключ не нужен: сервер принимает запросы без него.
         ai_key = _text("AI_API_KEY")
@@ -298,6 +316,7 @@ class Settings:
             github_api_url=(_text("GITHUB_API_URL") or "https://api.github.com").rstrip("/"),
             github_events=_events(_text("GITHUB_EVENTS") or DEFAULT_EVENTS),
             github_send_history=_flag("GITHUB_SEND_HISTORY", False),
+            github_discover=github_discover,
             github_fetch_limit=_int("GITHUB_FETCH_LIMIT", 30, minimum=1, maximum=100),
             ai_provider=provider,
             ai_key=ai_key,
@@ -321,7 +340,17 @@ class Settings:
     def masked(self) -> list[tuple[str, str]]:
         """Пары «настройка → значение» для стартового лога, без секретов."""
         return [
-            ("репозитории", ", ".join(self.github_repos)),
+            ("репозитории из настроек", ", ".join(self.github_repos)),
+            (
+                "автообнаружение репозиториев",
+                "выключено: задан список, он решающий"
+                if self.github_repos
+                else (
+                    "включено (все доступные токену)"
+                    if self.github_discover
+                    else "выключено"
+                ),
+            ),
             ("события", ", ".join(self.github_events)),
             ("чат", self.telegram_chat_id),
             ("провайдер", self.ai_provider),

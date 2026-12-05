@@ -12,7 +12,7 @@ description: "Следит за репозиторием GitHub и присыл�
 # через `git clone --depth 1`, тегов в таком клоне нет, и версия должна
 # читаться из файла, а не из git. Совпадение двух значений проверяет
 # smoke_local.py, иначе они разъедутся молча.
-version: "0.1.0"
+version: "0.2.0"
 
 # Точка входа: файл, который раннер запускает отдельным процессом.
 entry: bot.py
@@ -40,8 +40,12 @@ env:
     description: "personal access token с правом читать репозиторий (classic: repo, fine-grained: Issues/Pull requests read)"
 
   GITHUB_REPOS:
-    required: true
-    description: "список репозиториев через запятую или перевод строки: owner/repo, owner2/repo2; ссылки https://github.com/owner/repo тоже принимает"
+    required: false
+    description: "ГЛАВНАЯ настройка: список репозиториев через запятую или перевод строки (owner/repo). Если задан — модуль следит ТОЛЬКО за ними, автообнаружение не запускается. Ссылки https://github.com/owner/repo тоже принимает"
+
+  GITHUB_DISCOVER:
+    default: "true"
+    description: "влияет ТОЛЬКО когда GITHUB_REPOS пуст: true — работать со всеми репозиториями, доступными токену (свои, где вы участник, репозитории организаций); false — тогда список обязателен. При непустом GITHUB_REPOS ни на что не влияет"
 
   GITHUB_REPO:
     required: false

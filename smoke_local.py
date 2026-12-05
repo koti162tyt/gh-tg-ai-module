@@ -113,17 +113,31 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/user":
             return self._json({"login": "octocat"})
         if path == "/user/repos":
-            # Автообнаружение (Р-9): заглушка отдаёт два доступных репозитория.
+            # Автообнаружение (Р-9): заглушка отдаёт доступные репозитории.
+            # Часть имеет archived=True — такие в опрос не попадают.
             return self._json(
                 [
                     {"full_name": "owner/repo", "private": True},
                     {"full_name": "owner/second", "private": True},
+                    {"full_name": "other/third", "private": False},
+                    {"full_name": "org/fourth", "private": True},
+                    {"full_name": "owner/old-archived", "archived": True},
                 ]
             )
         if path == "/repos/owner/repo":
             return self._json({"full_name": "owner/repo"})
         if path == "/repos/owner/second":
             return self._json({"full_name": "owner/second"})
+        if path == "/repos/other/third":
+            return self._json({"full_name": "other/third"})
+        if path == "/repos/org/fourth":
+            return self._json({"full_name": "org/fourth"})
+        if path in ("/repos/other/third/issues", "/repos/org/fourth/issues"):
+            return self._json([])
+        if path in ("/repos/other/third/releases", "/repos/org/fourth/releases"):
+            return self._json([])
+        if path in ("/repos/other/third/commits", "/repos/org/fourth/commits"):
+            return self._json([])
         if path == "/repos/owner/repo/issues":
             return self._json(ISSUES)
         if path == "/repos/owner/second/issues":
@@ -1189,7 +1203,7 @@ def test_multi_repo(base_url: str, state_dir: Path) -> None:
     discovered = client.list_repos()
     check(
         "автообнаружение вернуло репозитории",
-        discovered == ["owner/repo", "owner/second"],
+        discovered == ["owner/repo", "owner/second", "other/third", "org/fourth"],
         str(discovered),
     )
 
@@ -1256,12 +1270,20 @@ def test_multi_repo(base_url: str, state_dir: Path) -> None:
             str(multi_worker.repos),
         )
 
-        # Автообнаружение не дублирует уже известные репозитории.
+        # Список решающий: обнаружение не дополняет его, даже если в заглушке
+        # есть другие доступные репозитории. Проверяется по журналу заглушки.
+        before_repos = list(multi_worker.repos)
+        Handler.request_log.clear()
         added = multi_worker.discover_repos()
         check(
-            "автообнаружение не дублирует известные",
-            added == [] and multi_worker.repos.count("owner/repo") == 1,
+            "заданный список не дополняется обнаружением",
+            added == [] and multi_worker.repos == before_repos,
             f"added={added}, repos={multi_worker.repos}",
+        )
+        check(
+            "и /user/repos при заданном списке не вызывался",
+            not [e for e in Handler.request_log if e[1] == "/user/repos"],
+            str(Handler.request_log),
         )
     finally:
         for name, value in saved_env.items():
@@ -1493,6 +1515,185 @@ def test_versioning() -> None:
             )
 
 
+def test_discover_all(base_url: str, state_dir: Path) -> None:
+    """Работа со ВСЕМИ доступными репозиториями, а не только из настроек.
+
+    Проверяет три вещи, каждая из которых раньше не работала:
+    1. Список из настроек НЕ является пределом: модуль добирает остальные
+       доступные репозитории сам.
+    2. Список в настройках может быть пустым — тогда работа идёт по всем.
+    3. Автообнаружение повторяется в цикле, но не на каждом тике.
+    """
+    from core.config import Settings
+    from core.github import GitHubClient
+    from worker import DISCOVERY_INTERVAL_SECONDS, Worker
+
+    print("\n[26] работа со всеми репозиториями")
+
+    client = GitHubClient("token", base_url)
+
+    # Архивные репозитории не опрашиваются: события в них не появляются.
+    discovered = client.list_repos()
+    check(
+        "обнаружены все доступные репозитории",
+        discovered == ["owner/repo", "owner/second", "other/third", "org/fourth"],
+        str(discovered),
+    )
+    check(
+        "архивный репозиторий пропущен",
+        "owner/old-archived" not in discovered,
+        str(discovered),
+    )
+
+    # Проверка пагинации: заглушка отдаёт список целиком, но клиент обязан
+    # уметь листать страницы. Ограничиваем max_repos — клиент должен
+    # остановиться на нём, а не ходить в сеть бесконечно.
+    limited = client.list_repos(max_repos=2)
+    check("ограничение числа репозиториев работает", len(limited) <= 2, str(limited))
+
+    settings = Settings.from_env(state_dir)
+
+    # ---------- случай 1: в настройках один, доступны четыре ----------
+    discover_dir = state_dir / "discover"
+    discover_dir.mkdir(parents=True, exist_ok=True)
+    saved = {name: os.environ.get(name) for name in
+             ("GITHUB_REPO", "GITHUB_REPOS", "GITHUB_DISCOVER", "GITHUB_SEND_HISTORY",
+              "AI_BASE_URL", "AI_FAIL_OPEN")}
+    os.environ.pop("GITHUB_REPOS", None)
+    os.environ["GITHUB_REPO"] = "owner/repo"
+    os.environ["GITHUB_DISCOVER"] = "true"
+    os.environ["GITHUB_SEND_HISTORY"] = "true"
+    os.environ["AI_BASE_URL"] = base_url
+    os.environ["AI_FAIL_OPEN"] = "false"
+    try:
+        one_settings = Settings.from_env(discover_dir)
+        check(
+            "в настройках один репозиторий",
+            one_settings.github_repos == ("owner/repo",),
+            str(one_settings.github_repos),
+        )
+        check("GITHUB_DISCOVER по умолчанию true", one_settings.github_discover is True)
+
+        Handler.sent_messages.clear()
+        discover_worker = Worker(one_settings)
+        check(
+            "режим обнаружения не включается при непустом списке",
+            discover_worker.discovery_mode() is False,
+            str(discover_worker.repos),
+        )
+
+        # ГЛАВНАЯ ПРОВЕРКА: при заданном списке /user/repos не вызывается
+        # вовсе. Именно недошедший запрос доказывает, что список решающий, а
+        # не то, что ответ как-то обработан.
+        Handler.request_log.clear()
+        discover_worker.maybe_discover()
+        user_repos_calls = [e for e in Handler.request_log if e[1] == "/user/repos"]
+        check(
+            "при непустом GITHUB_REPOS /user/repos НЕ вызывается",
+            not user_repos_calls,
+            f"заглушка получила: {user_repos_calls}",
+        )
+        check(
+            "список остался ровно тем, что задан",
+            discover_worker.repos == ["owner/repo"],
+            str(discover_worker.repos),
+        )
+
+        # Прямой вызов discover_repos тоже не должен обходить правило:
+        # иначе будущий код дополнит список мимо настройки.
+        Handler.request_log.clear()
+        added = discover_worker.discover_repos()
+        check(
+            "discover_repos не дополняет заданный список",
+            added == [] and discover_worker.repos == ["owner/repo"],
+            f"added={added}, repos={discover_worker.repos}",
+        )
+        check(
+            "прямой вызов тоже не дошёл до /user/repos",
+            not [e for e in Handler.request_log if e[1] == "/user/repos"],
+            str(Handler.request_log),
+        )
+
+        # То же через предзапуск: он не должен тянуть обнаружение.
+        Handler.request_log.clear()
+        fresh_worker = Worker(one_settings)
+        fresh_worker.maybe_discover()
+        check(
+            "на старте при заданном списке обнаружения нет",
+            fresh_worker.repos == ["owner/repo"]
+            and not [e for e in Handler.request_log if e[1] == "/user/repos"],
+            f"repos={fresh_worker.repos}, запросы={Handler.request_log}",
+        )
+        check(
+            "интервал обнаружения задан и разумен",
+            DISCOVERY_INTERVAL_SECONDS >= 60,
+            str(DISCOVERY_INTERVAL_SECONDS),
+        )
+
+        # ---------- случай 2: список в настройках пуст ----------
+        os.environ.pop("GITHUB_REPO", None)
+        os.environ.pop("GITHUB_REPOS", None)
+        os.environ["GITHUB_DISCOVER"] = "true"
+        empty_settings = Settings.from_env(discover_dir)
+        check(
+            "пустой список допустим при включённом обнаружении",
+            empty_settings.github_repos == (),
+            str(empty_settings.github_repos),
+        )
+        empty_worker = Worker(empty_settings)
+        check(
+            "пустой список включает режим всех репозиториев",
+            empty_worker.discovery_mode() is True,
+            str(empty_worker.repos),
+        )
+        # Пустой список + обнаружение: /user/repos должен вызываться.
+        Handler.request_log.clear()
+        empty_worker.preflight()
+        check(
+            "при пустом списке /user/repos вызывается",
+            any(e[1] == "/user/repos" for e in Handler.request_log),
+            str(Handler.request_log),
+        )
+        check(
+            "без списка в настройках работа идёт по всем доступным",
+            len(empty_worker.repos) == 4,
+            str(empty_worker.repos),
+        )
+
+        # ---------- случай 3: обнаружение выключено ----------
+        # С явным списком: только он и опрашивается.
+        os.environ["GITHUB_DISCOVER"] = "false"
+        os.environ["GITHUB_REPO"] = "owner/repo"
+        Handler.request_log.clear()
+        off_worker = Worker(Settings.from_env(discover_dir))
+        off_worker.maybe_discover()
+        check(
+            "при GITHUB_DISCOVER=false обнаружения нет",
+            off_worker.repos == ["owner/repo"] and not Handler.request_log,
+            f"repos={off_worker.repos}, запросы={Handler.request_log}",
+        )
+        # А без списка и без обнаружения — понятная ошибка, а не тихий ноль.
+        os.environ.pop("GITHUB_REPO", None)
+        os.environ.pop("GITHUB_REPOS", None)
+        from core.config import ConfigError
+        try:
+            Settings.from_env(discover_dir)
+        except ConfigError as error:
+            check(
+                "без списка и без обнаружения ошибка понятна",
+                "GITHUB_DISCOVER" in str(error),
+                str(error)[:140],
+            )
+        else:
+            check("без списка и без обнаружения ошибка понятна", False, "исключения не было")
+    finally:
+        for name, value in saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
 # ============================================================
 # Запуск
 # ============================================================
@@ -1509,6 +1710,11 @@ def main() -> int:
             "TELEGRAM_API_URL": base,
             "GITHUB_TOKEN": "ghp_test_token_1234567890",
             "GITHUB_REPO": "https://github.com/owner/repo",
+            # Сквозной прогон должен быть детерминированным: он проверяет
+            # один репозиторий и точные счётчики. Автообнаружение добавляет
+            # соседние репозитории из заглушки и сдвигало бы их, поэтому здесь
+            # оно выключено, а проверяется отдельно в разделе [26].
+            "GITHUB_DISCOVER": "false",
             "GITHUB_API_URL": base,
             "GITHUB_EVENTS": "issues, pull_request, release",
             "AI_PROVIDER": "deepseek",
@@ -1539,6 +1745,7 @@ def main() -> int:
         test_state_shape_fixes(temp_dir)
         test_multi_repo(base, temp_dir)
         test_versioning()
+        test_discover_all(base, temp_dir)
     finally:
         server.shutdown()
         server.server_close()

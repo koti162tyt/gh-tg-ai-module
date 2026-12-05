@@ -390,27 +390,66 @@ class GitHubClient:
 
     # ---------- репозитории (Р-9) ----------
 
-    def list_repos(self, affiliation: str = "owner", limit: int = 100) -> list[str]:
-        """Возвращает доступные токену репозитории в виде owner/name.
+    # Доступ токена бывает трёх видов, и по умолчанию нужны ВСЕ три: иначе
+    # модуль «видит» только свои репозитории и молча пропускает те, где он
+    # участник или член организации. Именно из-за этого значения по умолчанию
+    # модуль раньше не мог работать со всеми репозиториями, к которым есть доступ.
+    ALL_AFFILIATIONS = "owner,collaborator,organization_member"
 
-        Это автообнаружение (Р-9): не нужно вручную перечислять всё, к чему
-        есть доступ. affiliation=owner — свои репозитории; допустимы также
-        collaborator, organization_member и их комбинации через запятую.
+    def list_repos(
+        self,
+        affiliation: str = ALL_AFFILIATIONS,
+        max_repos: int = 300,
+        page_size: int = 100,
+    ) -> list[str]:
+        """Возвращает ВСЕ доступные токену репозитории в виде owner/name.
+
+        Автообнаружение (Р-9): не нужно вручную перечислять всё, к чему есть
+        доступ. GitHub отдаёт /user/repos страницами, поэтому список читается
+        постранично: без этого после первых 100 репозиториев остальные
+        оставались невидимыми, и «работает со всеми» было неправдой.
+
+        Args:
+            affiliation: owner, collaborator, organization_member или их
+                комбинация через запятую. По умолчанию — все три.
+            max_repos: предохранитель: сколько репозиториев максимум собрать.
+            page_size: размер страницы, GitHub допускает до 100.
         """
-        rows = self._get(
-            "/user/repos",
-            {"affiliation": affiliation, "per_page": min(limit, 100), "sort": "updated"},
-        )
-        if not isinstance(rows, list):
-            return []
-
         found: list[str] = []
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            name = row.get("full_name")
-            if isinstance(name, str) and name and name not in found:
-                found.append(name)
+        page = 1
+        size = max(1, min(page_size, 100))
+
+        while len(found) < max_repos:
+            rows = self._get(
+                "/user/repos",
+                {
+                    "affiliation": affiliation,
+                    "per_page": size,
+                    "page": page,
+                    "sort": "updated",
+                },
+            )
+            if not isinstance(rows, list) or not rows:
+                break
+
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                # archived — репозиторий только для чтения: события в нём
+                # больше не появляются, опрашивать его бессмысленно.
+                if row.get("archived"):
+                    continue
+                name = row.get("full_name")
+                if isinstance(name, str) and name and name not in found:
+                    found.append(name)
+                    if len(found) >= max_repos:
+                        break
+
+            # Короткая страница означает, что список кончился.
+            if len(rows) < size:
+                break
+            page += 1
+
         return found
 
     def create_repo(self, name: str, private: bool = True, description: str = "") -> str:

@@ -37,6 +37,10 @@ from core.telegram import TelegramClient, TelegramError
 # история пуста, и без предела в чат улетело бы сразу 30 сообщений.
 MAX_PER_TICK = 5
 
+# Как часто повторять автообнаружение репозиториев. Список меняется редко,
+# а /user/repos на каждый тик зря тратил бы лимит GitHub (5000 запросов в час).
+DISCOVERY_INTERVAL_SECONDS = 15 * 60
+
 
 class Worker:
     """Опрашивает GitHub и отправляет уведомления в Telegram."""
@@ -86,6 +90,10 @@ class Worker:
         # тридцать последних issue репозитория.
         self.baselined = False
 
+        # Время последнего автообнаружения: список репозиториев обновляется
+        # не каждый тик, а раз в DISCOVERY_INTERVAL_SECONDS.
+        self.last_discovery = 0.0
+
     # ---------- служебное ----------
 
     def log(self, message: str) -> None:
@@ -107,6 +115,10 @@ class Worker:
         Падать здесь дешевле: панель покажет причину сразу, а не после минуты
         тишины в чате, когда выяснится, что токен неверный.
         """
+        # Автообнаружение до проверки доступа: иначе модуль, настроенный на
+        # пару репозиториев, так и не узнал бы про остальные доступные.
+        self.maybe_discover()
+
         login = self.github.verify(tuple(self.repos))
         self.log(
             f"GitHub: токен принят, владелец {login or '—'}, "
@@ -137,6 +149,10 @@ class Worker:
     def tick(self, index: int) -> None:
         """Одна итерация: забрать события по всем репозиториям, отправить новые."""
         self.polls += 1
+
+        # Новые репозитории подхватываются сами: владелец создал репозиторий
+        # через GitHub — модуль увидит его без перезапуска панели.
+        self.maybe_discover()
 
         events: list[Issue] = []
         for repo in list(self.repos):
@@ -258,11 +274,21 @@ class Worker:
     # ---------- новые репозитории (Р-9) ----------
 
     def discover_repos(self) -> list[str]:
-        """Добавляет к опросу репозитории, доступные токену.
+        """Добавляет к опросу все репозитории токена, когда списка нет.
 
-        Автообнаружение (Р-9): не нужно вручную перечислять всё, к чему есть
-        доступ. Уже известные репозитории не дублируются.
+        Автообнаружение (Р-9) — это РЕЖИМ НА СЛУЧАЙ ПУСТОГО СПИСКА, а не
+        дополнение к нему. Владелец выбрал: «список главный, всё — только если
+        списка нет». Поэтому при непустом GITHUB_REPOS метод ничего не делает:
+        явный список — это ограничение того, за чем модуль следит, и разбавлять
+        его чужими репозиториями нельзя.
+
+        Уже известные репозитории не дублируются.
         """
+        if self.settings.github_repos:
+            # Страховка от прямого вызова: правило должно держаться не только
+            # в maybe_discover(), иначе любой будущий код обойдёт его молча.
+            return []
+
         try:
             found = self.github.list_repos()
         except Exception as error:
@@ -275,6 +301,30 @@ class Worker:
         if added:
             self.log(f"автообнаружение: добавлено {len(added)} репозиториев ({', '.join(added)})")
         return added
+
+    def discovery_mode(self) -> bool:
+        """Работает ли модуль в режиме «все доступные репозитории».
+
+        Режим возможен только при ПУСТОМ списке и разрешённом обнаружении.
+        При заполненном GITHUB_REPOS значение GITHUB_DISCOVER ни на что не
+        влияет: список решающий.
+        """
+        return not self.settings.github_repos and self.settings.github_discover
+
+    def maybe_discover(self) -> None:
+        """Повторяет автообнаружение не чаще, чем раз в DISCOVERY_INTERVAL.
+
+        Вызывается на старте и в цикле, но при заполненном списке репозиториев
+        не делает НИЧЕГО — даже запроса в сеть. Иначе модуль, настроенный на
+        два репозитория, начал бы опрашивать всё, что видит токен.
+        """
+        if not self.discovery_mode():
+            return
+        now = time.time()
+        if self.last_discovery and now - self.last_discovery < DISCOVERY_INTERVAL_SECONDS:
+            return
+        self.last_discovery = now
+        self.discover_repos()
 
     def create_repo(self, name: str, private: bool = True, description: str = "") -> str:
         """Создаёт репозиторий и сразу ставит его в очередь опроса.
