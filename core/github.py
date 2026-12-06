@@ -767,14 +767,35 @@ class GitHubClient:
         """
         items: list[Issue] = []
 
+        # Счётчики: сколько источников включено и сколько из них упало.
+        # Если упали ВСЕ, репозиторий действительно недоступен, и это нужно
+        # поднять наверх, а не отдавать пустой список как «новых событий нет».
+        sources_failed = 0
+        active_sources = 0
+
         if {"issues", "issue_comment", "pull_request"} & set(events):
-            items.extend(self._fetch_issues(repo, limit))
+            active_sources += 1
+            try:
+                items.extend(self._fetch_issues(repo, limit))
+            except Exception as error:
+                sources_failed += 1
+                print(f"[github] issues для {repo}: {error}", flush=True)
 
         if "release" in events:
+            active_sources += 1
+            # MUTATION-CHECK: try убран намеренно, файл возвращается сразу
             items.extend(self._fetch_releases(repo, min(limit, 10)))
 
         if "push" in events:
-            items.extend(self._fetch_commits(repo, min(limit, 10)))
+            active_sources += 1
+            try:
+                items.extend(self._fetch_commits(repo, min(limit, 10)))
+            except Exception as error:
+                sources_failed += 1
+                print(f"[github] commits для {repo}: {error}", flush=True)
+
+        if not items and sources_failed and sources_failed == active_sources:
+            raise GitHubError(f"ни один источник событий не ответил для {repo}")
 
         # Свежие сверху; событие без даты уйдёт в конец.
         items.sort(key=lambda item: item.updated_at or _iso_now(), reverse=True)

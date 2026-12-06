@@ -81,6 +81,12 @@ class Handler(BaseHTTPRequestHandler):
     # остановила запрещённый вызов ДО сети, а не просто вернула ошибку.
     request_log: list[tuple[str, str]] = []
     created_repos: list[dict] = []
+    # Отказ на /releases (раздел [30]): у fine-grained токена часто нет права
+    # на Releases, GitHub отвечает 403. Заглушка должна уметь это повторить,
+    # иначе изоляцию ошибок в fetch_events нечем проверить.
+    releases_should_fail = False
+    # Отказ на /issues (раздел [30]): нужен для случая «упали ВСЕ источники».
+    issues_should_fail = False
 
     # ---------- состояние для раздела [27] ----------
     # Вердикт CI переключается между прогонами: один прогон проверяет все
@@ -172,6 +178,9 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/repos/other/third/commits", "/repos/org/fourth/commits"):
             return self._json([])
         if path == "/repos/owner/repo/issues":
+            if Handler.issues_should_fail:
+                # Ответ GitHub, когда токену не хватает прав на Issues.
+                return self._json({"message": "Resource not accessible by integration"}, 403)
             return self._json(ISSUES)
         if path == "/repos/owner/second/issues":
             # Второй репозиторий: своё событие, чтобы проверить обход обоих.
@@ -265,6 +274,9 @@ class Handler(BaseHTTPRequestHandler):
                 }
             )
         if path == "/repos/owner/repo/releases":
+            if Handler.releases_should_fail:
+                # Ответ GitHub, когда токену не выдано право на Releases.
+                return self._json({"message": "Resource not accessible by integration"}, 403)
             return self._json([])
         if path == "/repos/owner/second/releases":
             return self._json([])
@@ -2651,6 +2663,94 @@ def test_chronology(base_url: str, state_dir: Path) -> None:
           first.index("201") > first.index("102"), str(first))
 
 
+def test_source_isolation(base_url: str) -> None:
+    """Ошибка одного источника событий не лишает остальных (раздел [30]).
+
+    Реальный сценарий: у fine-grained токена нет права на Releases, GitHub
+    отвечает 403. До изоляции это исключение обрывало весь fetch_events —
+    issues тоже пропадали, а worker писал «GitHub недоступен, пропускаю тик».
+    То есть сломанный releases останавливал уведомления по issues навсегда.
+    """
+    import io
+    from contextlib import redirect_stdout
+
+    from core.github import GitHubClient, GitHubError
+
+    print("\n[30] изоляция ошибок источников событий")
+
+    client = GitHubClient("token", base_url)
+    repo = "owner/repo"
+
+    # а) releases отвечает 403, issues — как обычно
+    Handler.releases_should_fail = True
+    buffer = io.StringIO()
+    events = []
+    fetch_error = None
+    try:
+        with redirect_stdout(buffer):
+            events = client.fetch_events(repo, ("issues", "release"))
+    except Exception as error:  # noqa: BLE001 — регресс должен дать FAIL, не трейсбек
+        fetch_error = error
+    finally:
+        Handler.releases_should_fail = False
+    output = buffer.getvalue()
+
+    # в) результат НЕ пустой: issues собрались
+    check(
+        "изоляция: issue-события собраны, несмотря на 403 от releases",
+        fetch_error is None and len(events) > 0,
+        f"{type(fetch_error).__name__}: {fetch_error}" if fetch_error
+        else f"событий {len(events)}",
+    )
+    check(
+        "изоляция: в результате есть именно issue",
+        any(event.kind in ("issue", "pull_request") for event in events),
+        str([event.kind for event in events][:5]),
+    )
+    # г) в выводе есть слово releases
+    check(
+        "изоляция: в логе назван упавший источник (releases)",
+        "releases" in output,
+        output[:200],
+    )
+    check(
+        "изоляция: в логе назван репозиторий",
+        repo in output,
+        output[:200],
+    )
+
+    # Обратный случай: все источники упали — нужна честная ошибка, а не
+    # пустой список под видом «новых событий нет».
+    Handler.releases_should_fail = True
+    Handler.issues_should_fail = True
+    buffer_all = io.StringIO()
+    raised = None
+    try:
+        with redirect_stdout(buffer_all):
+            client.fetch_events(repo, ("issues", "release"))
+    except GitHubError as error:
+        raised = error
+    except Exception as error:  # noqa: BLE001
+        raised = error
+    finally:
+        Handler.releases_should_fail = False
+        Handler.issues_should_fail = False
+
+    check("изоляция: все источники упали -> поднята ошибка", raised is not None,
+          "вернулся пустой список вместо ошибки")
+    check(
+        "изоляция: ошибка говорит, что ни один источник не ответил",
+        "ни один источник" in str(raised or ""),
+        str(raised)[:150],
+    )
+
+    # Контроль: без отказов всё работает как раньше.
+    check(
+        "изоляция: без отказов события собираются",
+        len(client.fetch_events(repo, ("issues", "release"))) > 0,
+    )
+
+
 # ============================================================
 # Запуск
 # ============================================================
@@ -2706,6 +2806,7 @@ def main() -> int:
         test_write_methods(base)
         test_main_guard_and_summary(base)
         test_chronology(base, temp_dir)
+        test_source_isolation(base)
     finally:
         server.shutdown()
         server.server_close()
