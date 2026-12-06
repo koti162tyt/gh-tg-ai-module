@@ -469,9 +469,19 @@ def _forbid_protected_write(method: str, path: str, payload: object) -> None:
     там, где стоит check_allowed, и по той же причине: новый метод не сможет
     её обойти по забывчивости.
 
-    Проверяются только ЗАПИСИ. DELETE ветки Р-4 прямо не запрещает (удаление
-    веток и force-push разрешены), поэтому DELETE не трогаем. Но и force-push
-    в main остаётся запрещён: это всё равно прямая запись в защищённую ветку.
+    Проверяются ЗАПИСИ и УДАЛЕНИЕ. Про удаление нужна точность, потому что
+    здесь легко переусердствовать:
+
+    * DELETE рабочей ветки (ai/x, feature/y) Р-4 разрешает прямо — ИИ должен
+      уметь убирать за собой. Такие удаления проходят;
+    * DELETE ЗАЩИЩЁННОЙ ветки (main/master) — это не «удаление ветки» в смысле
+      Р-4, а уничтожение всей истории репозитория: несравнимо хуже прямой
+      записи, которую мы уже запрещаем. Поэтому запрещено.
+
+    Полагаться на GitHub здесь нельзя, хотя он и вернёт 422 на удаление ветки
+    по умолчанию: (а) default-ветка не всегда main — при default=master ветка
+    main остаётся обычной и удаляется; (б) default можно сменить, и наши
+    защиты этого не заметят; (в) своя проверка стоит три строки.
     """
     verb = (method or "").upper()
     target = _normalize_path(path or "")
@@ -479,8 +489,12 @@ def _forbid_protected_write(method: str, path: str, payload: object) -> None:
     # Пишем в ветку через эти пути. PUT /contents из белого списка удалён,
     # но проверка оставлена и для него: дешёвая страховка на случай, если
     # путь когда-нибудь вернут, — тогда запрет main продолжит работать.
+    #
+    # DELETE входит в список намеренно: удаление main/master — уничтожение
+    # истории, а не «уборка ветки». Удаление рабочих веток Р-4 разрешает, и
+    # это остаётся: запрет срабатывает ниже, только для защищённых имён.
     writes_via_refs = (
-        verb in ("POST", "PATCH", "PUT")
+        verb in ("POST", "PATCH", "PUT", "DELETE")
         and re.search(r"^/repos/[^/]+/[^/]+/git/refs(/.*)?$", target) is not None
     )
     writes_via_contents = (
@@ -962,11 +976,29 @@ class GitHubClient:
         """
         forbid_protected_branch(branch, "создание ветки")
         base_sha = self._ref_sha(repo, from_branch)
-        data = self._request(
-            "POST",
-            f"/repos/{repo}/git/refs",
-            payload={"ref": f"refs/heads/{branch}", "sha": base_sha},
-        )
+        try:
+            data = self._request(
+                "POST",
+                f"/repos/{repo}/git/refs",
+                payload={"ref": f"refs/heads/{branch}", "sha": base_sha},
+            )
+        except HttpError as error:
+            # 422 «Reference already exists» — это НЕ сбой намерения, а «уже
+            # создано». При ретраях и повторных попытках ИИ это самый частый
+            # ответ, и оператор должен видеть «ветка есть, работай в ней», а не
+            # JSON от GitHub.
+            if error.status == 422:
+                body_lower = (error.body or "").lower()
+                if "already exists" in body_lower:
+                    raise GitHubError(
+                        f"ветка {branch!r} в {repo} уже существует — "
+                        "используй её, создавать не нужно"
+                    ) from error
+                raise GitHubError(
+                    f"GitHub не принял создание ветки {branch!r} в {repo} (422): "
+                    f"{(error.body or '')[:200]}"
+                ) from error
+            raise
         if isinstance(data, dict):
             sha = ((data.get("object") or {}).get("sha")) or data.get("sha")
             if isinstance(sha, str) and sha:
