@@ -783,8 +783,11 @@ class GitHubClient:
 
         if "release" in events:
             active_sources += 1
-            # MUTATION-CHECK: try убран намеренно, файл возвращается сразу
-            items.extend(self._fetch_releases(repo, min(limit, 10)))
+            try:
+                items.extend(self._fetch_releases(repo, min(limit, 10)))
+            except Exception as error:
+                sources_failed += 1
+                print(f"[github] releases для {repo}: {error}", flush=True)
 
         if "push" in events:
             active_sources += 1
