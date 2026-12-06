@@ -346,6 +346,21 @@ class Handler(BaseHTTPRequestHandler):
         return self._json({"message": "not found"}, 404)
 
 
+    def do_DELETE(self) -> None:
+        """DELETE /git/refs/heads/{branch}: удаление ветки.
+
+        Отвечает 204 без тела, как GitHub. Записываем в журнал: по нему
+        проверяется, что запрещённое удаление main не дошло до сети.
+        """
+        path = self.path.split("?")[0]
+        Handler.request_log.append(("DELETE", path))
+        payload = self._body()
+        if "/git/refs/heads/" in path:
+            Handler.git_calls.append(("ref-delete", payload))
+            return self._json({"deleted": True})
+        return self._json({"message": "not found"}, 404)
+
+
 def serve() -> ThreadingHTTPServer:
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -2331,6 +2346,59 @@ def test_main_guard_and_summary(base_url: str) -> None:
           raised_contents is not None, "запрос прошёл")
     check("шов: PUT /contents не дошёл до заглушки", not Handler.request_log,
           str(Handler.request_log))
+
+    # ---------- DELETE защищённой ветки (Р-14) ----------
+    # У DELETE имя ветки живёт только в ПУТИ: в теле ничего нет. Раньше
+    # _forbid_protected_write его не трогала, и DELETE main проходил.
+    #
+    # Почему это не переусердствование: Р-4 разрешает удаление РАБОЧИХ веток
+    # (ai/x, feature/y) — ИИ должен уметь убирать за собой. Но удаление main
+    # это не «уборка ветки», а уничтожение всей истории репозитория.
+    #
+    # GitHub сам вернёт 422 на удаление default-ветки, но полагаться на это
+    # нельзя: default бывает не main, его можно сменить, и своя проверка
+    # стоит три строки.
+
+    def expect_delete_forbidden(label: str, path: str):
+        reset()
+        raised = None
+        try:
+            client._request("DELETE", path)
+        except ForbiddenGitHubCall as error:
+            raised = error
+        except GitHubError as error:
+            raised = error
+        except Exception as error:  # noqa: BLE001
+            raised = error
+        check(f"DELETE {label}: отклонён", raised is not None,
+              "исключения не было — удаление прошло")
+        check(f"DELETE {label}: текст называет Р-14",
+              "Р-14" in str(raised or ""), str(raised)[:130])
+        check(f"DELETE {label}: до заглушки НЕ дошло", not Handler.request_log,
+              f"заглушка получила {Handler.request_log}")
+
+    expect_delete_forbidden("main", f"/repos/{repo}/git/refs/heads/main")
+    expect_delete_forbidden("master", f"/repos/{repo}/git/refs/heads/master")
+    expect_delete_forbidden("MAIN (регистр)", f"/repos/{repo}/git/refs/heads/MAIN")
+
+    def expect_delete_allowed(label: str, path: str):
+        reset()
+        raised = None
+        try:
+            client._request("DELETE", path)
+        except Exception as error:  # noqa: BLE001
+            raised = error
+        check(f"DELETE {label}: проходит (Р-4 разрешает уборку веток)",
+              raised is None, f"{type(raised).__name__}: {raised}" if raised else "")
+        check(f"DELETE {label}: запрос дошёл до заглушки",
+              any(e[0] == "DELETE" for e in Handler.request_log),
+              str(Handler.request_log))
+
+    expect_delete_allowed("ai/x", f"/repos/{repo}/git/refs/heads/ai/x")
+    expect_delete_allowed("feature/y", f"/repos/{repo}/git/refs/heads/feature/y")
+    # Префикс не должен ловиться: mainline — обычная ветка.
+    expect_delete_allowed("mainline (префикс не ловим)",
+                          f"/repos/{repo}/git/refs/heads/mainline")
 
     # --- merge_pull не ограничен: это и есть разрешённый путь в main ---
     Handler.check_runs = [{"name": "tests", "status": "completed", "conclusion": "success"}]
