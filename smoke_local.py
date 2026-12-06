@@ -110,6 +110,11 @@ class Handler(BaseHTTPRequestHandler):
     # per_page=100, а не 30 по умолчанию (иначе 150 файлов молча станут 30).
     last_files_query: dict = {}
 
+    # ---------- состояние для раздела [29]: хронология ----------
+    # true — заглушка обслуживает два репозитория с известными временами.
+    chrono_mode: bool = False
+    chrono_issues: dict = {}
+
     # ---------- служебное ----------
 
     def log_message(self, *args) -> None:  # тишина в выводе теста
@@ -187,6 +192,19 @@ class Handler(BaseHTTPRequestHandler):
                     }
                 ]
             )
+        # ---------- хронология (раздел [29]) ----------
+        # Два репозитория с известными временами: repo-old отдаёт 5 декабря,
+        # repo-new — 6 декабря. Форма ответа — настоящий GET /issues.
+        # releases/commits тоже обязаны отвечать: fetch_events запрашивает их
+        # при включённых событиях, и 404 на них обрывает весь репозиторий.
+        if Handler.chrono_mode and "/repos/" in path:
+            repo_key = "/".join(path.split("/")[2:4])
+            if repo_key in Handler.chrono_issues:
+                if path.endswith("/issues"):
+                    return self._json(Handler.chrono_issues[repo_key])
+                if path.endswith("/releases") or path.endswith("/commits"):
+                    return self._json([])
+
         if path == "/repos/owner/repo/issues/2/comments":
             return self._json(
                 [
@@ -2498,6 +2516,141 @@ def test_main_guard_and_summary(base_url: str) -> None:
     )
 
 
+def test_chronology(base_url: str, state_dir: Path) -> None:
+    """Хронология уведомлений не зависит от порядка репозиториев (раздел [29]).
+
+    ЗЕРКАЛЬНЫЙ тест: один и тот же набор данных прогоняется дважды, с
+    ПРОТИВОПОЛОЖНЫМ порядком репозиториев в настройках. Результат обязан быть
+    одинаковым. Это и есть суть проверки: дефект был именно в зависимости от
+    порядка строк в GITHUB_REPOS, поэтому тест с одним порядком мог бы
+    случайно пройти на сломанном коде — ровно та история, что случилась у
+    errors с первым тестом.
+
+    Данные нарочно сделаны так, чтобы reverse() давал ЛОЖНЫЙ порядок:
+    в первом репозитории события СТАРЫЕ, во втором НОВЫЕ. При склейке
+    [старые..., новые...] и reverse() получается [новые наоборот..., старые
+    наоборот...] — новые уходят в чат раньше старых.
+    """
+    from core.config import Settings
+    from worker import Worker
+
+    print("\n[29] хронология не зависит от порядка репозиториев")
+
+    # Известные времена: repo-old даёт 5 декабря, repo-new — 6 декабря.
+    Handler.chrono_issues = {
+        "owner/repo-old": [
+            {
+                "number": 101,
+                "title": "старое событие A",
+                "body": "",
+                "html_url": "https://github.com/owner/repo-old/issues/101",
+                "user": {"login": "alice"},
+                "state": "open",
+                "labels": [],
+                "comments": 0,
+                "updated_at": "2026-12-05T09:00:00Z",
+                "created_at": "2026-12-05T09:00:00Z",
+                "pull_request": None,
+            },
+            {
+                "number": 102,
+                "title": "старое событие B",
+                "body": "",
+                "html_url": "https://github.com/owner/repo-old/issues/102",
+                "user": {"login": "alice"},
+                "state": "open",
+                "labels": [],
+                "comments": 0,
+                "updated_at": "2026-12-05T10:00:00Z",
+                "created_at": "2026-12-05T10:00:00Z",
+                "pull_request": None,
+            },
+        ],
+        "owner/repo-new": [
+            {
+                "number": 201,
+                "title": "новое событие A",
+                "body": "",
+                "html_url": "https://github.com/owner/repo-new/issues/201",
+                "user": {"login": "bob"},
+                "state": "open",
+                "labels": [],
+                "comments": 0,
+                "updated_at": "2026-12-06T09:00:00Z",
+                "created_at": "2026-12-06T09:00:00Z",
+                "pull_request": None,
+            },
+            {
+                "number": 202,
+                "title": "новое событие B",
+                "body": "",
+                "html_url": "https://github.com/owner/repo-new/issues/202",
+                "user": {"login": "bob"},
+                "state": "open",
+                "labels": [],
+                "comments": 0,
+                "updated_at": "2026-12-06T10:00:00Z",
+                "created_at": "2026-12-06T10:00:00Z",
+                "pull_request": None,
+            },
+        ],
+    }
+    Handler.chrono_mode = True
+
+    saved_env = {
+        name: os.environ.get(name)
+        for name in ("GITHUB_REPOS", "GITHUB_REPO", "GITHUB_DISCOVER",
+                     "GITHUB_SEND_HISTORY", "AI_BASE_URL", "AI_FAIL_OPEN")
+    }
+
+    def run_with_order(order: str, tag: str) -> list[str]:
+        """Прогоняет тик с заданным порядком репозиториев и возвращает заголовки."""
+        work_dir = state_dir / f"chrono-{tag}"
+        work_dir.mkdir(parents=True, exist_ok=True)
+        os.environ.pop("GITHUB_REPO", None)
+        os.environ["GITHUB_REPOS"] = order
+        os.environ["GITHUB_DISCOVER"] = "false"
+        # Историю не принимаем: нужно именно отправить все четыре события.
+        os.environ["GITHUB_SEND_HISTORY"] = "true"
+        os.environ["AI_BASE_URL"] = base_url
+        os.environ["AI_FAIL_OPEN"] = "false"
+
+        Handler.sent_messages.clear()
+        worker = Worker(Settings.from_env(work_dir))
+        worker.tick(0)
+        # Возвращаем порядок отправки по тексту сообщений: в каждом есть
+        # номер issue, он и определяет событие.
+        result: list[str] = []
+        for message in Handler.sent_messages:
+            text = str(message.get("text") or "")
+            for number in ("101", "102", "201", "202"):
+                if f"#{number}" in text:
+                    result.append(number)
+                    break
+        return result
+
+    try:
+        first = run_with_order("owner/repo-old, owner/repo-new", "old-first")
+        second = run_with_order("owner/repo-new, owner/repo-old", "new-first")
+    finally:
+        Handler.chrono_mode = False
+        for name, value in saved_env.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+    check("хронология: отправлены все четыре события",
+          len(first) == 4 and len(second) == 4, f"{first} / {second}")
+    check("хронология: по возрастанию времени",
+          first == ["101", "102", "201", "202"], str(first))
+    # ГЛАВНОЕ: порядок репозиториев в настройках не влияет ни на что.
+    check("хронология: зеркальный порядок даёт тот же результат",
+          first == second, f"{first} / {second}")
+    check("хронология: новые события не обгоняют старые",
+          first.index("201") > first.index("102"), str(first))
+
+
 # ============================================================
 # Запуск
 # ============================================================
@@ -2552,6 +2705,7 @@ def main() -> int:
         test_discover_all(base, temp_dir)
         test_write_methods(base)
         test_main_guard_and_summary(base)
+        test_chronology(base, temp_dir)
     finally:
         server.shutdown()
         server.server_close()
