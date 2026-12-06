@@ -679,15 +679,6 @@ def test_http_fixes() -> None:
 
     print("\n[17] HTTP: секреты, повторы и не-JSON ответ")
 
-    # Повторы в core/http.py спят по-настоящему (Retry-After и backoff), и на
-    # проверках это давало 13 секунд из 60 доступных. Проверяется ЛОГИКА
-    # повторов, а не терпение: подменяем time.sleep в модуле http на пустышку.
-    # Счётчики запросов при этом остаются настоящими — заглушка считает их сама.
-    import core.http as http_module
-
-    real_sleep = http_module.time.sleep
-    http_module.time.sleep = lambda seconds: None
-
     # 1. Токен бота живёт в пути URL и раньше попадал в текст ошибки целиком.
     masked = redact_url("https://api.telegram.org/bot123456:SECRET-TOKEN/sendMessage")
     check(
@@ -789,9 +780,6 @@ def test_http_fixes() -> None:
 
     empty_base = serve_stub(NoContent)
     check("пустое тело читается как {}", request_json("GET", empty_base + "/x", timeout=5) == {})
-
-    # Возвращаем настоящий sleep: подмена не должна утекать в другие разделы.
-    http_module.time.sleep = real_sleep
 
 
 def test_ai_shape_fixes() -> None:
@@ -2210,6 +2198,64 @@ def test_main_guard_and_summary(base_url: str) -> None:
             check(f"commit_files в {branch!r} проходит", reached > 0, str(reached))
         except GitHubError as error:
             check(f"commit_files в {branch!r} проходит", False, str(error)[:140])
+
+    # ---------- БЛОКЕР: префиксное совпадение ветки (_ref_sha) ----------
+    # GitHub GET /git/refs/heads/{ref} — «List matching references»: если ветки
+    # НЕТ, но есть ветки, начинающиеся с этого имени, он вернёт их массивом.
+    # Пока брался refs[0], commit_files отправлял коммит в историю ЧУЖОЙ ветки.
+    # Документация: https://docs.github.com/en/rest/git/refs
+    import core.github as gh_module
+
+    original_get = GitHubClient._get
+
+    def fake_get(self, path, params=None):
+        # Заглушка-ловушка: на запрос ai/fix отдаём ТОЛЬКО чужую ai/fix-old.
+        if "/git/refs/heads/ai/fix" in path:
+            return [{"ref": "refs/heads/ai/fix-old", "object": {"sha": "SHA_CHUZHOJ"}}]
+        return original_get(self, path, params)
+
+    GitHubClient._get = fake_get
+    try:
+        # commit_files не должен ни писать, ни брать sha чужой ветки.
+        reset()
+        raised = None
+        try:
+            client.commit_files(repo, "ai/fix", {"x.py": "x"}, "в чужую историю")
+        except GitHubError as error:
+            raised = error
+        except Exception as error:  # noqa: BLE001
+            raised = error
+        check("блокер: commit_files не пишет в историю чужой ветки",
+              raised is not None, "запись прошла — используется чужая ветка")
+        check("блокер: текст ошибки говорит про похожие ветки",
+              "похожие" in str(raised or "") or "нет ветки" in str(raised or ""),
+              str(raised)[:150])
+        check("блокер: в чужую ветку ничего не ушло",
+              not [e for e in Handler.request_log if e[0] == "PATCH"],
+              str(Handler.request_log))
+
+        # create_branch тоже не должен брать чужую ветку как базу.
+        raised_branch = None
+        try:
+            client.create_branch(repo, "feature/from-ai-fix", from_branch="ai/fix")
+        except GitHubError as error:
+            raised_branch = error
+        except Exception as error:  # noqa: BLE001
+            raised_branch = error
+        check("блокер: create_branch не создаёт ветку от чужой",
+              raised_branch is not None, "ветка создана от чужой базы")
+    finally:
+        GitHubClient._get = original_get
+
+    # А точное имя существующей ветки работает как надо.
+    reset()
+    try:
+        branch_sha = client.create_branch(repo, "feature/ok", from_branch="ai/fix-old")
+        check("блокер: точное имя ветки по-прежнему работает",
+              branch_sha == "base-sha", str(branch_sha))
+    except GitHubError as error:
+        check("блокер: точное имя ветки по-прежнему работает", False, str(error)[:140])
+
 
     # ---------- защита НА ШВЕ, где видно тело запроса ----------
     # Главное: имя ветки у POST /git/refs и PUT /contents живёт в payload,
