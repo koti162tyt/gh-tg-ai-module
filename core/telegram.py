@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import re
 
-from .http import HttpError, request_json
+from .http import DEFAULT_TIMEOUT, HttpError, request_json
 
 # Жёсткий лимит Telegram на текст одного сообщения.
 #
@@ -104,10 +104,24 @@ class TelegramClient:
 
     # ---------- транспорт ----------
 
-    def _call(self, method: str, payload: dict | None = None):
+    def _call(
+        self,
+        method: str,
+        payload: dict | None = None,
+        *,
+        timeout: float | None = None,
+    ):
+        """Запрос к Bot API.
+
+        timeout нужен для long polling: сокет обязан ждать дольше, чем сам
+        Telegram держит соединение, иначе опрос будет обрываться по таймауту
+        на каждом пустом ответе.
+        """
         url = f"{self.api_url}/bot{self.token}/{method}"
         try:
-            return request_json("POST", url, payload=payload or {})
+            return request_json(
+                "POST", url, payload=payload or {}, timeout=timeout or DEFAULT_TIMEOUT
+            )
         except HttpError as error:
             raise TelegramError(self._explain(method, error)) from error
 
@@ -180,6 +194,43 @@ class TelegramClient:
                     f"{data.get('description') or 'без описания'}"
                 )
         return len(parts)
+
+    def get_updates(
+        self,
+        offset: int = 0,
+        *,
+        timeout: int = 25,
+        limit: int = 100,
+        allowed_updates: list[str] | None = None,
+    ) -> list[dict]:
+        """Long polling: забирает новые обновления из чата.
+
+        Пустой список — не ошибка, а нормальный ответ «за timeout секунд
+        ничего не пришло». Разбор обновлений — дело worker, клиент не должен
+        знать, что такое команда.
+
+        timeout здесь — сколько Telegram держит соединение. Сокетный таймаут
+        обязан быть больше, иначе соединение оборвётся раньше ответа.
+        """
+        payload: dict = {
+            "offset": offset,
+            "timeout": timeout,
+            "limit": limit,
+        }
+        if allowed_updates:
+            payload["allowed_updates"] = allowed_updates
+
+        # Запас на сокет: long polling ждёт timeout секунд, соединению нужно
+        # немного больше, чтобы получить ответ, а не оборваться по таймауту.
+        socket_timeout = float(timeout) + 10.0
+
+        data = self._call("getUpdates", payload, timeout=socket_timeout)
+        if not data.get("ok"):
+            raise TelegramError(
+                f"getUpdates вернул ok=false: {data.get('description') or 'без описания'}"
+            )
+        result = data.get("result") or []
+        return result if isinstance(result, list) else []
 
 
 def split_message(text: str, limit: int = MAX_MESSAGE_CHARS) -> list[str]:
