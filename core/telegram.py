@@ -245,6 +245,54 @@ class TelegramClient:
         data = self._call("deleteWebhook", {"drop_pending_updates": False})
         return bool(data.get("ok"))
 
+    def send_with_markup(
+        self,
+        text: str,
+        buttons: list[list[tuple[str, str]]] | None = None,
+    ) -> int:
+        """Отправляет сообщение с кнопками и возвращает message_id.
+
+        buttons — список рядов, в каждом ряду пары (подпись, callback_data).
+        Формат нужен для подтверждения по Р-13: человек видит сводку и
+        нажимает «Да» или «Нет», не набирая команду руками.
+
+        message_id возвращается, потому что по нему потом снимаются кнопки,
+        когда план истечёт: нажатие на мёртвую кнопку хуже её отсутствия.
+        """
+        payload: dict = {
+            "chat_id": self.chat_id,
+            "text": text,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+        }
+        if buttons:
+            payload["reply_markup"] = {
+                "inline_keyboard": [
+                    [{"text": caption, "callback_data": data} for caption, data in row]
+                    for row in buttons
+                ]
+            }
+
+        data = self._call("sendMessage", payload)
+        if not data.get("ok"):
+            raise TelegramError(
+                f"sendMessage вернул ok=false: {data.get('description') or 'без описания'}"
+            )
+        result = data.get("result") or {}
+        return int(result.get("message_id") or 0)
+
+    def answer_callback(self, callback_id: str, text: str = "") -> bool:
+        """Подтверждает нажатие кнопки.
+
+        Без этого вызова на кнопке в клиенте крутятся «часики», а человек
+        думает, что бот завис. text показывается всплывающей подсказкой.
+        """
+        payload: dict = {"callback_query_id": callback_id}
+        if text:
+            payload["text"] = text[:200]
+        data = self._call("answerCallbackQuery", payload)
+        return bool(data.get("ok"))
+
 
 def split_message(text: str, limit: int = MAX_MESSAGE_CHARS) -> list[str]:
     """Делит сообщение на части, не разрывая HTML-теги и не теряя разметку.
