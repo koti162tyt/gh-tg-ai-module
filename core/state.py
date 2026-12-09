@@ -28,7 +28,7 @@ import tempfile
 import time
 from pathlib import Path
 
-STATE_VERSION = 2
+STATE_VERSION = 3
 
 # Храним отпечатки за 30 дней и не больше 2000 записей: этого хватает, чтобы
 # переживать перезапуски, и достаточно мало, чтобы файл оставался мелким.
@@ -87,10 +87,19 @@ class State:
         path: Path,
         sent: dict[str, int] | None = None,
         recent: dict[str, int] | None = None,
+        inbox: dict | None = None,
     ) -> None:
         self.path = path
         self.sent: dict[str, int] = sent or {}
         self.recent: dict[str, int] = recent or {}
+        # Приём сообщений Telegram. Две отметки, обе на диске:
+        # taken — до какого update_id ВЗЯЛИ в работу (пишется сразу после
+        #   getUpdates: защита от повторной выдачи при падении);
+        # offset — до какого успешно ОБРАБОТАЛИ (защита от потери той же
+        #   пачки: getUpdates отдаёт до 100 обновлений за раз).
+        # ids — обработанные update_id, чтобы отсечь дубль после падения
+        #   между приёмом и сохранением offset.
+        self.inbox: dict = inbox or {}
         self.dirty = False
 
     # ---------- загрузка и сохранение ----------
@@ -140,7 +149,23 @@ class State:
             except (TypeError, ValueError):
                 continue
 
-        state = cls(path, cleaned, recent)
+        inbox_raw = data.get("inbox")
+        inbox: dict = {"taken": 0, "offset": 0, "ids": {}}
+        if isinstance(inbox_raw, dict):
+            for name in ("taken", "offset"):
+                try:
+                    inbox[name] = int(inbox_raw.get(name) or 0)
+                except (TypeError, ValueError):
+                    inbox[name] = 0
+            ids_raw = inbox_raw.get("ids")
+            if isinstance(ids_raw, dict):
+                for key, value in ids_raw.items():
+                    try:
+                        inbox["ids"][str(key)] = int(value)
+                    except (TypeError, ValueError):
+                        continue
+
+        state = cls(path, cleaned, recent, inbox)
         # Чистим сразу при загрузке, а не только в save(): save() выходит
         # раньше самой чистки, если dirty=False, и файл с просроченными
         # записями оставался бы расти. При загрузке модуль всё равно
@@ -158,7 +183,12 @@ class State:
             return
 
         self.prune()
-        payload = {"version": STATE_VERSION, "sent": self.sent, "recent": self.recent}
+        payload = {
+            "version": STATE_VERSION,
+            "sent": self.sent,
+            "recent": self.recent,
+            "inbox": self.inbox,
+        }
 
         self.path.parent.mkdir(parents=True, exist_ok=True)
         handle, temp_name = tempfile.mkstemp(

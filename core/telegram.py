@@ -232,6 +232,19 @@ class TelegramClient:
         result = data.get("result") or []
         return result if isinstance(result, list) else []
 
+    def delete_webhook(self) -> bool:
+        """Снимает привязанный вебхук.
+
+        Без этого getUpdates вернёт 409 Conflict: Telegram не отдаёт
+        обновления через polling, пока к боту привязан вебхук. Вызывается
+        один раз на старте и повторно при получении 409.
+
+        drop_pending_updates НЕ передаём намеренно: он стирает накопленную
+        очередь сообщений, а модуль мог быть выключен, пока человек писал.
+        """
+        data = self._call("deleteWebhook", {"drop_pending_updates": False})
+        return bool(data.get("ok"))
+
 
 def split_message(text: str, limit: int = MAX_MESSAGE_CHARS) -> list[str]:
     """Делит сообщение на части, не разрывая HTML-теги и не теряя разметку.
