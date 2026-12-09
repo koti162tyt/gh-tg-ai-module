@@ -142,7 +142,7 @@ class Worker:
         accepted = 0
         for item in updates:
             update_id = int(item.get("update_id") or 0)
-            if update_id in inbox.get("ids", {}):
+            if str(update_id) in inbox.get("ids", {}):
                 continue
 
             message = item.get("message") or {}
