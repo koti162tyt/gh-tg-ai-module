@@ -94,11 +94,80 @@ class Worker:
         # не каждый тик, а раз в DISCOVERY_INTERVAL_SECONDS.
         self.last_discovery = 0.0
 
+        # Сколько сообщений принято из чата за всё время. Для /status.
+        self.received = 0
+
     # ---------- служебное ----------
 
     def log(self, message: str) -> None:
         if self.settings.log_level == "debug" or not message.startswith("debug:"):
             print(f"[worker] {message}", flush=True)
+
+    # ---------- входящий канал ----------
+
+    def allowed_user(self, user_id: int) -> bool:
+        """Пускать ли этого человека к командам (Р-8).
+
+        Пустой белый список значит «никому нельзя». Иначе любой, кто нашёл
+        бота в Telegram, смог бы менять код в репозитории.
+        """
+        return int(user_id) in self.settings.telegram_allowed_users
+
+    def poll_updates(self) -> int:
+        """Забирает новые сообщения из чата и продвигает отметки в state.
+
+        Порядок отметок важен и неочевиден:
+          taken — двигаем СРАЗУ после приёма пачки. Иначе падение до
+            сохранения offset приведёт к повторной выдаче всей пачки.
+          offset — двигаем после того, как сообщение разобрано. Иначе
+            падение потеряет его навсегда.
+
+        Пока разбора нет (следующая правка), считаем пачку обработанной:
+        иначе при первом же запуске накопленные сообщения выдавались бы
+        вечно. Это временно и будет заменено на разбор.
+        """
+        inbox = self.state.inbox
+        offset = int(inbox.get("offset") or 0)
+
+        updates = self.telegram.get_updates(offset=offset + 1, timeout=25)
+        if not updates:
+            return 0
+
+        # Максимальный update_id в пачке — до него мы её «взяли».
+        highest = max(int(item.get("update_id") or 0) for item in updates)
+        inbox["taken"] = max(int(inbox.get("taken") or 0), highest)
+        self.state.dirty = True
+        self.state.save()
+
+        accepted = 0
+        for item in updates:
+            update_id = int(item.get("update_id") or 0)
+            if update_id in inbox.get("ids", {}):
+                continue
+
+            message = item.get("message") or {}
+            sender = (message.get("from") or {}).get("id")
+            if sender is None:
+                # Служебные обновления без автора (например, callback_query
+                # разбирается отдельно) пока пропускаем.
+                continue
+
+            if not self.allowed_user(sender):
+                # Чужое сообщение не разбираем и не тратим на него модель.
+                self.log(f"сообщение от {sender} отклонено: нет в белом списке")
+            else:
+                accepted += 1
+                text = (message.get("text") or "").strip()
+                if text:
+                    self.log(f"принято от {sender}: {text[:60]}")
+
+            inbox.setdefault("ids", {})[str(update_id)] = int(time.time())
+            inbox["offset"] = max(int(inbox.get("offset") or 0), update_id)
+            self.state.dirty = True
+            self.state.save()
+
+        self.received += accepted
+        return len(updates)
 
     def describe(self) -> None:
         """Один раз печатает, с чем модуль запустился. Секреты — замаскированы."""
