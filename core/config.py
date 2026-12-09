@@ -106,6 +106,33 @@ def _flag(name: str, default: bool) -> bool:
     raise ConfigError(f"{name} должна быть true или false, получено {raw!r}")
 
 
+def _telegram_users(raw: str) -> tuple[int, ...]:
+    """Разбирает белый список Telegram user id: числа через запятую.
+
+    Пустая строка — это «никому нельзя», а не «всем можно». Обратное
+    умолчание превратило бы бота в открытую дверь в репозиторий: любой,
+    кто найдёт его в Telegram, смог бы менять код.
+
+    Нечисловое значение — ошибка конфигурации, а не молчаливый пропуск:
+    опечатка в id иначе выглядела бы как «доступ есть, но не работает».
+    """
+    names: list[int] = []
+    for chunk in raw.replace(";", ",").replace("\n", ",").split(","):
+        piece = chunk.strip()
+        if not piece:
+            continue
+        try:
+            value = int(piece)
+        except ValueError as error:
+            raise ConfigError(
+                f"TELEGRAM_ALLOWED_USERS: {piece!r} не число — нужны Telegram "
+                "user id через запятую"
+            ) from error
+        if value not in names:
+            names.append(value)
+    return tuple(names)
+
+
 def _repo(raw: str, name: str = "GITHUB_REPO") -> str:
     """Приводит ссылку на репозиторий к виду owner/repo.
 
@@ -233,6 +260,10 @@ class Settings:
     telegram_token: str
     telegram_chat_id: str
     telegram_api_url: str
+    # Кто имеет право отдавать команды. Только явные числовые id: чужие
+    # сообщения игнорируются молча. Пустой список — бот не реагирует ни на
+    # кого, и это единственное безопасное умолчание.
+    telegram_allowed_users: tuple[int, ...]
 
     # GitHub
     github_token: str
@@ -311,6 +342,9 @@ class Settings:
             telegram_token=telegram_token,
             telegram_chat_id=telegram_chat_id,
             telegram_api_url=(_text("TELEGRAM_API_URL") or "https://api.telegram.org").rstrip("/"),
+            telegram_allowed_users=_telegram_users(
+                _text("TELEGRAM_ALLOWED_USERS")
+            ),
             github_token=github_token,
             github_repos=github_repos,
             github_api_url=(_text("GITHUB_API_URL") or "https://api.github.com").rstrip("/"),
