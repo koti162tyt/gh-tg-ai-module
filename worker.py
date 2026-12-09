@@ -62,7 +62,9 @@ class Worker:
         # репозиторий сюда, чтобы он начал опрашиваться без перезапуска.
         self.repos: list[str] = list(settings.github_repos)
         self.telegram = telegram or TelegramClient(
-            settings.telegram_token, settings.telegram_chat_id, settings.telegram_api_url
+            settings.telegram_token,
+            settings.telegram_allowed_users,
+            settings.telegram_api_url,
         )
         self.ai = ai or AIClient(
             settings.ai_key,
@@ -195,7 +197,7 @@ class Worker:
         )
 
         username = self.telegram.verify()
-        self.log(f"Telegram: бот @{username}, чат {self.settings.telegram_chat_id}")
+        self.log(f"Telegram: бот @{username}, получателей {len(self.settings.telegram_allowed_users)}")
 
         # Дешёвая проверка модели: если она падает, модуль всё равно работает,
         # но об этом стоит сказать в логе сразу, а не на первом issue.
@@ -216,8 +218,20 @@ class Worker:
     # ---------- работа ----------
 
     def tick(self, index: int) -> None:
-        """Одна итерация: забрать события по всем репозиториям, отправить новые."""
+        """Одна итерация: принять сообщения, забрать события, отправить новые."""
         self.polls += 1
+
+        # Приём сообщений идёт ПЕРВЫМ и независимо от GitHub: даже если
+        # GitHub недоступен, человек должен получать ответ на команды.
+        # Long polling занимает часть тика (до 25 с) — это нормально, оно
+        # само и есть пауза между опросами.
+        try:
+            self.poll_updates()
+        except Exception as error:
+            # Ошибка Telegram не должна убивать процесс и не должна лишать
+            # владельца уведомлений по GitHub. Пишем и продолжаем.
+            self.failed += 1
+            self.log(f"Telegram недоступен при приёме сообщений: {error}")
 
         # Новые репозитории подхватываются сами: владелец создал репозиторий
         # через GitHub — модуль увидит его без перезапуска панели.

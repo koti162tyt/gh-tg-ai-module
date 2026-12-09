@@ -603,7 +603,7 @@ def test_end_to_end(base_url: str, state_dir: Path) -> None:
     check("отправлено одно сообщение", len(Handler.sent_messages) == 1, str(len(Handler.sent_messages)))
     if Handler.sent_messages:
         text = Handler.sent_messages[0]["text"]
-        check("чат задан верно", Handler.sent_messages[0]["chat_id"] == "-1001234567890")
+        check("получатель — user id, а не канал", Handler.sent_messages[0]["chat_id"] == 100200300)
         check("разметка HTML включена", Handler.sent_messages[0]["parse_mode"] == "HTML")
         check("превью ссылок выключено", Handler.sent_messages[0]["disable_web_page_preview"] is True)
         check("сводка модели попала в текст", "пользователь не может сохранить" in text, text[:200])
@@ -687,7 +687,7 @@ def test_missing_env() -> None:
         check("отсутствие токена отклонено", False, "исключения не было")
 
     os.environ["TELEGRAM_BOT_TOKEN"] = "123:abc"
-    os.environ["TELEGRAM_CHAT_ID"] = "-100"
+    os.environ["TELEGRAM_ALLOWED_USERS"] = "100200300"
     os.environ["GITHUB_TOKEN"] = "ghp_x"
     os.environ["GITHUB_REPO"] = "owner/repo"
     os.environ.pop("AI_API_KEY", None)
@@ -1570,7 +1570,7 @@ def test_state_shape_fixes(state_dir: Path) -> None:
 
     saved_env = {
         name: os.environ.get(name)
-        for name in ("GITHUB_REPO", "TELEGRAM_CHAT_ID", "GITHUB_TOKEN", "AI_API_KEY")
+        for name in ("GITHUB_REPO", "TELEGRAM_ALLOWED_USERS", "GITHUB_TOKEN", "AI_API_KEY")
     }
     # Подменяем корень модуля, чтобы run() работал с временным каталогом.
     original_root = bot_module.MODULE_ROOT
@@ -2763,7 +2763,7 @@ def main() -> int:
     os.environ.update(
         {
             "TELEGRAM_BOT_TOKEN": "123456:test-token-for-smoke",
-            "TELEGRAM_CHAT_ID": "-1001234567890",
+            "TELEGRAM_ALLOWED_USERS": "100200300",
             "TELEGRAM_API_URL": base,
             "GITHUB_TOKEN": "ghp_test_token_1234567890",
             "GITHUB_REPO": "https://github.com/owner/repo",

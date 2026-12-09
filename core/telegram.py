@@ -95,11 +95,23 @@ def _close_tags(text: str) -> str:
 
 
 class TelegramClient:
-    """Отправка уведомлений в один чат."""
+    """Отправка уведомлений получателям из белого списка."""
 
-    def __init__(self, token: str, chat_id: str, api_url: str = "https://api.telegram.org") -> None:
+    def __init__(
+        self,
+        token: str,
+        recipients: tuple[int, ...] | list[int] | int | str = (),
+        api_url: str = "https://api.telegram.org",
+    ) -> None:
         self.token = token
-        self.chat_id = chat_id
+        # Кому слать: числовые user id. Пустой список — никому, и это
+        # осознанное умолчание: незнакомый чат не должен получать код
+        # владельца. Одиночное значение принимаем ради совместимости.
+        if isinstance(recipients, (int, str)):
+            recipients = (recipients,) if str(recipients).strip() else ()
+        self.recipients: tuple[int, ...] = tuple(
+            int(value) for value in recipients if str(value).strip()
+        )
         self.api_url = api_url.rstrip("/")
 
     # ---------- транспорт ----------
@@ -135,8 +147,8 @@ class TelegramClient:
             )
         if error.status == 400 and "chat not found" in error.body.lower():
             return (
-                "чат не найден: проверь TELEGRAM_CHAT_ID — для канала бери id вида "
-                "-100…, а бот должен быть в нём администратором"
+                "чат не найден: человек должен сам первым написать боту "
+                "(/start), иначе Telegram не даёт слать ему личные сообщения"
             )
         if error.status == 403:
             return (
@@ -172,28 +184,54 @@ class TelegramClient:
 
     # ---------- отправка ----------
 
-    def send_html(self, text: str) -> int:
-        """Отправляет сообщение, при необходимости режет его на части.
+    def send_html(self, text: str, to: int | None = None) -> int:
+        """Отправляет сообщение каждому получателю в личку.
 
-        Возвращает количество отправленных сообщений: по нему worker решает,
-        что событие доставлено и можно помечать его как обработанное.
+        Возвращает число успешных доставок: по нему worker решает, что
+        событие доставлено. Если получателей несколько, одно и то же
+        уведомление уходит всем — это уведомление команде, а не личное.
+
+        Ошибка одного получателя не мешает остальным: у кого-то может не
+        быть открытого диалога с ботом (Telegram требует, чтобы человек
+        первым написал боту), и это не повод не слать остальным.
         """
+        targets = (int(to),) if to is not None else self.recipients
+        if not targets:
+            return 0
+
         parts = split_message(text)
-        for index, part in enumerate(parts, start=1):
-            payload = {
-                "chat_id": self.chat_id,
-                "text": part,
-                "parse_mode": "HTML",
-                "disable_web_page_preview": True,
-                "disable_notification": False,
-            }
-            data = self._call("sendMessage", payload)
-            if not data.get("ok"):
-                raise TelegramError(
-                    f"sendMessage вернул ok=false на части {index}/{len(parts)}: "
-                    f"{data.get('description') or 'без описания'}"
-                )
-        return len(parts)
+        delivered = 0
+        last_error: Exception | None = None
+
+        for chat in targets:
+            for index, part in enumerate(parts, start=1):
+                payload = {
+                    "chat_id": chat,
+                    "text": part,
+                    "parse_mode": "HTML",
+                    "disable_web_page_preview": True,
+                }
+                try:
+                    data = self._call("sendMessage", payload)
+                except TelegramError as error:
+                    last_error = error
+                    print(
+                        f"[telegram] {chat} не получил часть {index}/{len(parts)}: {error}",
+                        flush=True,
+                    )
+                    break
+                if not data.get("ok"):
+                    last_error = TelegramError(
+                        f"sendMessage вернул ok=false: "
+                        f"{data.get('description') or 'без описания'}"
+                    )
+                    print(f"[telegram] {chat}: {last_error}", flush=True)
+                    break
+                delivered += 1
+
+        if delivered == 0 and last_error is not None:
+            raise TelegramError(str(last_error))
+        return delivered
 
     def get_updates(
         self,
@@ -249,6 +287,7 @@ class TelegramClient:
         self,
         text: str,
         buttons: list[list[tuple[str, str]]] | None = None,
+        to: int | None = None,
     ) -> int:
         """Отправляет сообщение с кнопками и возвращает message_id.
 
@@ -259,8 +298,13 @@ class TelegramClient:
         message_id возвращается, потому что по нему потом снимаются кнопки,
         когда план истечёт: нажатие на мёртвую кнопку хуже её отсутствия.
         """
+        targets = (int(to),) if to is not None else self.recipients
+        chat = targets[0] if targets else 0
+        if not chat:
+            raise TelegramError("некому слать: список получателей пуст")
+
         payload: dict = {
-            "chat_id": self.chat_id,
+            "chat_id": chat,
             "text": text,
             "parse_mode": "HTML",
             "disable_web_page_preview": True,

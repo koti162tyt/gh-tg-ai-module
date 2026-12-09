@@ -258,11 +258,11 @@ class Settings:
 
     # Telegram
     telegram_token: str
-    telegram_chat_id: str
     telegram_api_url: str
-    # Кто имеет право отдавать команды. Только явные числовые id: чужие
-    # сообщения игнорируются молча. Пустой список — бот не реагирует ни на
-    # кого, и это единственное безопасное умолчание.
+    # Кто имеет право отдавать команды и кому слать уведомления. Только
+    # явные числовые id: чужие сообщения игнорируются молча. Пустой список —
+    # это «никому», и такое умолчание безопасно: незнакомый чат не должен
+    # получать код владельца.
     telegram_allowed_users: tuple[int, ...]
 
     # GitHub
@@ -311,9 +311,6 @@ class Settings:
         telegram_token = _required(
             "TELEGRAM_BOT_TOKEN", "токен бота от @BotFather, он же нужен для getMe"
         )
-        telegram_chat_id = _required(
-            "TELEGRAM_CHAT_ID", "id канала или группы, куда слать уведомления (например, -1001234567890)"
-        )
         github_token = _required("GITHUB_TOKEN", "personal access token с доступом к репозиторию")
         # Автообнаружение читаем ДО списка: при включённом обнаружении пустой
         # список — это «все доступные репозитории», а не ошибка настройки.
@@ -340,10 +337,9 @@ class Settings:
             root=root,
             state_path=root / "data" / "state.json",
             telegram_token=telegram_token,
-            telegram_chat_id=telegram_chat_id,
             telegram_api_url=(_text("TELEGRAM_API_URL") or "https://api.telegram.org").rstrip("/"),
             telegram_allowed_users=_telegram_users(
-                _text("TELEGRAM_ALLOWED_USERS")
+                _text("TELEGRAM_ALLOWED_USERS") or _text("TELEGRAM_CHAT_ID")
             ),
             github_token=github_token,
             github_repos=github_repos,
@@ -386,7 +382,12 @@ class Settings:
                 ),
             ),
             ("события", ", ".join(self.github_events)),
-            ("чат", self.telegram_chat_id),
+            (
+                "получатели",
+                ", ".join(str(user) for user in self.telegram_allowed_users)
+                if self.telegram_allowed_users
+                else "никого — задай TELEGRAM_ALLOWED_USERS",
+            ),
             ("провайдер", self.ai_provider),
             ("модель", self.ai_model or "по умолчанию"),
             ("адрес API", self.ai_base_url),

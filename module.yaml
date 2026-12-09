@@ -30,9 +30,9 @@ env:
     secret: true
     description: "токен бота от @BotFather; нужен для getMe и отправки сообщений"
 
-  TELEGRAM_CHAT_ID:
+  TELEGRAM_ALLOWED_USERS:
     required: true
-    description: "id канала или группы для уведомлений: -100… для канала, бот должен быть админом"
+    description: "кому слать и кто может командовать: Telegram user id через запятую; человек должен первым написать боту /start"
 
   GITHUB_TOKEN:
     required: true
