@@ -208,7 +208,7 @@ class TelegramClient:
                 payload = {
                     "chat_id": chat,
                     "text": part,
-                    "parse_mode": "HTML",
+                    "parse_mode": "NONE",
                     "disable_web_page_preview": True,
                 }
                 try:
