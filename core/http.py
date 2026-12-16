@@ -24,10 +24,15 @@ RETRY_STATUSES = (429, 500, 502, 503, 504)
 MAX_ATTEMPTS = 3
 
 # Повторять имеет смысл только идемпотентные запросы. POST в Telegram
-# (sendMessage) и в модель (chat/completions) повторить безопасно нельзя:
-# первый может отправить сообщение дважды, второй — второй раз списать
-# токены за уже полученный ответ. Такие запросы делаются один раз, а
-# повтором занимается следующий тик worker.
+# (sendMessage) повторить безопасно нельзя: он может отправить сообщение
+# дважды. Такие запросы делаются один раз, а повтором занимается следующий
+# тик worker.
+#
+# Но есть POST, которые повторять БЕЗОПАСНО и нужно: chat/completions у
+# провайдера, который ответил «capacity exhausted». Провайдер не начал
+# работу, значит повтор ничего не спишет второй раз. Такой вызов помечается
+# явно флагом retry_safe — по умолчанию POST по-прежнему не повторяется,
+# чтобы случайно не отправить сообщение дважды.
 IDEMPOTENT_METHODS = ("GET", "HEAD", "OPTIONS")
 
 # Токен бота живёт прямо в пути URL: api.telegram.org/bot<token>/sendMessage.
@@ -112,10 +117,11 @@ def request_json(
     payload: object | None = None,
     timeout: float = DEFAULT_TIMEOUT,
     raw: bool = False,
+    retry_safe: bool = False,
 ):
     """Выполняет запрос и возвращает разобранный JSON (или текст при raw=True).
 
-    Повторяются только идемпотентные методы (GET/HEAD/OPTIONS) на 429/5xx.
+    Повторяются идемпотентные методы (GET/HEAD/OPTIONS) на 429/5xx.
     POST выполняется ровно один раз: повтор sendMessage отправил бы
     сообщение дважды, а повтор chat/completions списал бы токены дважды.
     Не помеченное событие worker отправит следующим тиком — это и есть
@@ -151,7 +157,11 @@ def request_json(
     request_headers.setdefault("User-Agent", "gh-tg-ai-module/1.0")
 
     last_error: HttpError | None = None
-    attempt_limit = MAX_ATTEMPTS if method.upper() in IDEMPOTENT_METHODS else 1
+    repeatable = (
+        method.upper() in IDEMPOTENT_METHODS
+        or (retry_safe and method.upper() == "POST")
+    )
+    attempt_limit = MAX_ATTEMPTS if repeatable else 1
     for attempt in range(attempt_limit):
         request = urllib.request.Request(
             url, data=body, headers=request_headers, method=method.upper()

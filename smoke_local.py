@@ -719,7 +719,7 @@ def test_http_fixes() -> None:
     `except HttpError`.
     """
     from core.ai import AIClient, AIError
-    from core.http import HttpError, redact_url, request_json
+    from core.http import MAX_ATTEMPTS, HttpError, redact_url, request_json
     from core.telegram import TelegramClient, TelegramError
 
     print("\n[17] HTTP: секреты, повторы и не-JSON ответ")
@@ -751,7 +751,10 @@ def test_http_fixes() -> None:
     check("POST на 5xx выполнен один раз", Post500.counters.get("post") == 1, str(Post500.counters))
     check("токен не утёк в текст ошибки", "SECRET-TOKEN-VALUE" not in error_text, error_text[:120])
 
-    # 3. Модель тоже POST: каждый повтор — это списанные токены заново.
+    # 3. Модель — POST, но повтор БЕЗОПАСЕН: провайдер, ответивший «capacity
+    # exhausted» или 5xx, работу не начинал, второй запрос ничего не спишет
+    # дважды. Поэтому повтор есть, но ограничен MAX_ATTEMPTS и только на
+    # коды «подожди и повтори».
     class AI500(StubHandler):
         def do_POST(self) -> None:
             self._drain()
@@ -764,9 +767,27 @@ def test_http_fixes() -> None:
     except AIError:
         pass
     check(
-        "повтора платного запроса к модели нет",
-        AI500.counters.get("ai") == 1,
-        str(AI500.counters),
+        "платный запрос к модели повторяется ограниченно",
+        AI500.counters.get("ai") == MAX_ATTEMPTS,
+        f"попыток {AI500.counters.get('ai')}, ожидалось {MAX_ATTEMPTS}",
+    )
+
+    # А вот на 400 повторяться нельзя: это ошибка запроса, а не «подожди».
+    class AI400(StubHandler):
+        def do_POST(self) -> None:
+            self._drain()
+            self._count("ai400")
+            self._json({"error": {"message": "bad request"}}, 400)
+
+    ai400_base = serve_stub(AI400)
+    try:
+        AIClient("key", ai400_base, "model").complete([{"role": "user", "content": "x"}])
+    except AIError:
+        pass
+    check(
+        "на 400 модель не повторяется",
+        AI400.counters.get("ai400") == 1,
+        f"попыток {AI400.counters.get('ai400')}, ожидалась 1",
     )
 
     # 4. GET повторять безопасно — он должен повторяться и дальше.

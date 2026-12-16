@@ -94,6 +94,11 @@ class AIClient:
                 headers=headers,
                 payload=payload,
                 timeout=self.timeout,
+                # Повтор здесь безопасен: провайдер, ответивший «capacity
+                # exhausted», работу не начинал, и второй запрос ничего не
+                # спишет дважды. Без этого перегруженный upstream бесплатной
+                # модели ронял сводку с первого раза.
+                retry_safe=True,
             )
         except HttpError as error:
             raise AIError(self._explain(error)) from error
@@ -139,12 +144,33 @@ class AIClient:
                 "каталог с /chat/completions) и AI_MODEL"
             )
         if error.status == 429:
-            if error.retry_after is not None:
-                return (
-                    f"провайдер упёрся в лимит запросов или квоту (HTTP 429), "
-                    f"ждать {error.retry_after:g} с"
+            # У 429 две разные причины, и путать их дорого: «кончилась квота»
+            # требует денег или другого ключа, «перегружен провайдер» —
+            # нескольких секунд ожидания. Различаем по телу ответа.
+            body = (error.body or "").lower()
+            overloaded = any(
+                marker in body
+                for marker in (
+                    "capacity is exhausted",
+                    "provider_overloaded",
+                    "overloaded",
+                    "capacity",
                 )
-            return "провайдер упёрся в лимит запросов или квоту (HTTP 429)"
+            )
+            wait = (
+                f", ждать {error.retry_after:g} с"
+                if error.retry_after is not None
+                else ""
+            )
+            if overloaded:
+                return (
+                    "провайдер модели перегружен (HTTP 429, capacity exhausted) — "
+                    f"это не твоя квота, а загрузка upstream{wait}. "
+                    "Повтор следующим тиком"
+                )
+            return (
+                f"провайдер упёрся в лимит запросов или квоту (HTTP 429){wait}"
+            )
         if error.status == 0:
             return f"провайдер недоступен: {error.body[:200]}"
         return f"провайдер ответил HTTP {error.status}: {error.body[:300]}"
