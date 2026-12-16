@@ -99,6 +99,11 @@ class Worker:
         # Сколько сообщений принято из чата за всё время. Для /status.
         self.received = 0
 
+        # Короткая история разговора по каждому человеку (role/content).
+        # В памяти: при перезапуске теряется, и это приемлемо — это разговор,
+        # а не действие. У настоящего контекста на диске будет отдельный ключ.
+        self.history: dict[int, list[dict[str, str]]] = {}
+
     # ---------- служебное ----------
 
     def log(self, message: str) -> None:
@@ -162,6 +167,12 @@ class Worker:
                 text = (message.get("text") or "").strip()
                 if text:
                     self.log(f"принято от {sender}: {text[:60]}")
+                    try:
+                        self.handle_command(int(sender), text)
+                    except Exception as error:
+                        # Ответ не должен ронять тик и мешать уведомлениям.
+                        self.failed += 1
+                        self.log(f"не смог ответить {sender}: {error}")
 
             inbox.setdefault("ids", {})[str(update_id)] = int(time.time())
             inbox["offset"] = max(int(inbox.get("offset") or 0), update_id)
@@ -170,6 +181,94 @@ class Worker:
 
         self.received += accepted
         return len(updates)
+
+    # ---------- команды из чата ----------
+
+    def handle_command(self, sender: int, text: str) -> None:
+        """Разбирает сообщение: слэш-команда или свободный текст (Р-7).
+
+        Слэш-команды — предсказуемые действия, свободный текст — разговор с
+        моделью. Ответ уходит в личку тому, кто написал.
+        """
+        raw = text.strip()
+        lowered = raw.lower()
+        command = lowered.split()[0] if lowered else ""
+
+        if command == "/stop":
+            self.state.set_actions(False, by=sender)
+            self.log(f"действия остановлены командой /stop от {sender}")
+            self.send_reply(sender, "Действия остановлены. Уведомления продолжаю присылать. Включить: /start")
+            return
+
+        if command == "/start":
+            self.state.set_actions(True, by=sender)
+            self.log(f"действия включены командой /start от {sender}")
+            self.send_reply(sender, "Действия включены. Уведомления идут.")
+            return
+
+        if command == "/status":
+            self.send_reply(sender, self.status_text())
+            return
+
+        if command in ("/help", "/помощь"):
+            self.send_reply(sender, self.help_text())
+            return
+
+        if command == "/fix":
+            # Действия в GitHub ещё не подключены к разговору.
+            self.send_reply(
+                sender,
+                "Команда /fix пока не исполняется: слой действий ещё не подключён к чату. "
+                "Доступны: /status, /stop, /start.",
+            )
+            return
+
+        # Свободный текст — отвечает модель. Это разговор, а не действие.
+        try:
+            answer = self.ai.reply(raw, history=self.history.get(sender, []))
+        except Exception as error:
+            self.log(f"модель не ответила {sender}: {error}")
+            self.send_reply(sender, f"Не смог ответить: {error}")
+            return
+        self.history.setdefault(sender, []).extend(
+            [
+                {"role": "user", "content": raw},
+                {"role": "assistant", "content": answer},
+            ]
+        )
+        self.history[sender] = self.history[sender][-8:]
+        self.send_reply(sender, answer)
+
+    def send_reply(self, chat_id: int, text: str) -> None:
+        """Отправляет ответ в личку одному человеку. Ошибка не роняет тик."""
+        try:
+            self.telegram.send_html(text, to=chat_id)
+        except Exception as error:
+            self.failed += 1
+            self.log(f"не смог отправить ответ {chat_id}: {error}")
+
+    def status_text(self) -> str:
+        """Короткий отчёт для /status: живое ли, что опрашивается."""
+        enabled = self.state.actions_enabled()
+        lines = [
+            f"Действия: {'включены' if enabled else 'ОСТАНОВЛЕНЫ (/stop)'}",
+            f"Репозиториев: {len(self.repos)}",
+            f"Получателей: {len(self.settings.telegram_allowed_users)}",
+            f"Принято сообщений: {self.received}",
+            f"Отправлено уведомлений: {self.sent}",
+            f"Ошибок: {self.failed}",
+        ]
+        return "\n".join(lines)
+
+    @staticmethod
+    def help_text() -> str:
+        return (
+            "/status — что происходит сейчас\n"
+            "/stop — остановить действия ИИ (уведомления продолжат идти)\n"
+            "/start — включить действия обратно\n"
+            "/fix <задача> — пока не исполняется\n"
+            "Свободный текст — просто ответ модели."
+        )
 
     def describe(self) -> None:
         """Один раз печатает, с чем модуль запустился. Секреты — замаскированы."""
@@ -198,6 +297,14 @@ class Worker:
 
         username = self.telegram.verify()
         self.log(f"Telegram: бот @{username}, получателей {len(self.settings.telegram_allowed_users)}")
+
+        # Снимаем привязанный вебхук: пока он есть, getUpdates возвращает
+        # 409 Conflict и входящий канал не работает вовсе. Один раз на старте.
+        # drop_pending_updates не передаём: он стёр бы накопленные сообщения.
+        try:
+            self.telegram.delete_webhook()
+        except Exception as error:
+            self.log(f"не смог снять вебхук: {error}")
 
         # Дешёвая проверка модели: если она падает, модуль всё равно работает,
         # но об этом стоит сказать в логе сразу, а не на первом issue.

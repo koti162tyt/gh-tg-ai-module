@@ -88,6 +88,7 @@ class State:
         sent: dict[str, int] | None = None,
         recent: dict[str, int] | None = None,
         inbox: dict | None = None,
+        actions: dict | None = None,
     ) -> None:
         self.path = path
         self.sent: dict[str, int] = sent or {}
@@ -100,6 +101,11 @@ class State:
         # ids — обработанные update_id, чтобы отсечь дубль после падения
         #   между приёмом и сохранением offset.
         self.inbox: dict = inbox or {}
+        # Рубильник Р-15. Отсутствие ключа означает «включено»: старый файл
+        # версии 2 про рубильник не знает, и после обновления модуль не должен
+        # оказаться в «всё выключено» без ведома владельца.
+        # actions = {"enabled": bool, "since": int, "by": int}
+        self.actions: dict = actions if actions is not None else {}
         self.dirty = False
 
     # ---------- загрузка и сохранение ----------
@@ -165,7 +171,19 @@ class State:
                     except (TypeError, ValueError):
                         continue
 
-        state = cls(path, cleaned, recent, inbox)
+        actions_raw = data.get("actions")
+        actions: dict = {}
+        if isinstance(actions_raw, dict):
+            if "enabled" in actions_raw:
+                actions["enabled"] = bool(actions_raw["enabled"])
+            for name in ("since", "by"):
+                try:
+                    if actions_raw.get(name) is not None:
+                        actions[name] = int(actions_raw[name])
+                except (TypeError, ValueError):
+                    continue
+
+        state = cls(path, cleaned, recent, inbox, actions)
         # Чистим сразу при загрузке, а не только в save(): save() выходит
         # раньше самой чистки, если dirty=False, и файл с просроченными
         # записями оставался бы расти. При загрузке модуль всё равно
@@ -188,6 +206,7 @@ class State:
             "sent": self.sent,
             "recent": self.recent,
             "inbox": self.inbox,
+            "actions": self.actions,
         }
 
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -207,6 +226,32 @@ class State:
             except OSError:
                 pass
             raise
+
+    # ---------- рубильник действий (Р-15) ----------
+
+    def actions_enabled(self) -> bool:
+        """Разрешены ли действия ИИ.
+
+        Отсутствие ключа — значит «включено»: файл старой версии про рубильник
+        не знает, и модуль после обновления не должен оказаться в «всё
+        выключено» без ведома владельца.
+        """
+        if "enabled" not in self.actions:
+            return True
+        return bool(self.actions["enabled"])
+
+    def set_actions(self, enabled: bool, by: int | None = None) -> None:
+        """Переключает рубильник и сохраняет на диск.
+
+        На диск — обязательно: флаг в памяти перезапуск панели сбросит, и
+        рубильник сработает один раз и тихо перестанет защищать.
+        """
+        self.actions["enabled"] = bool(enabled)
+        if by is not None:
+            self.actions["by"] = int(by)
+        self.actions["since"] = int(time.time())
+        self.dirty = True
+        self.save()
 
     # ---------- работа с историей ----------
 
