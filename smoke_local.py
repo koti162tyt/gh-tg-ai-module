@@ -88,6 +88,12 @@ class Handler(BaseHTTPRequestHandler):
     # Отказ на /issues (раздел [30]): нужен для случая «упали ВСЕ источники».
     issues_should_fail = False
 
+    # ---------- содержимое репозитория для файловой системы ИИ (раздел [31]) ----------
+    # Ключ — путь внутри репозитория ("" — корень), значение — файл (dict)
+    # или листинг каталога (list). Форма ответа — настоящая, из GitHub
+    # Contents API: у файла есть name/type/size/base64 content/sha.
+    contents_tree: dict = {}
+
     # ---------- состояние для раздела [27] ----------
     # Вердикт CI переключается между прогонами: один прогон проверяет все
     # четыре состояния (green/red/pending/none) и гейт мерджа для каждого.
@@ -164,9 +170,9 @@ class Handler(BaseHTTPRequestHandler):
                 ]
             )
         if path == "/repos/owner/repo":
-            return self._json({"full_name": "owner/repo"})
+            return self._json({"full_name": "owner/repo", "default_branch": "main"})
         if path == "/repos/owner/second":
-            return self._json({"full_name": "owner/second"})
+            return self._json({"full_name": "owner/second", "default_branch": "main"})
         if path == "/repos/other/third":
             return self._json({"full_name": "other/third"})
         if path == "/repos/org/fourth":
@@ -284,6 +290,16 @@ class Handler(BaseHTTPRequestHandler):
             return self._json([])
         if path == "/repos/owner/second/commits":
             return self._json([])
+
+        # ---------- содержимое репозитория для ФС ИИ (раздел [31]) ----------
+        # Форма GitHub Contents API: файл — объект с name/type/size/content
+        # в base64, каталог — массив таких объектов.
+        marker = "/repos/owner/repo/contents"
+        if Handler.contents_tree and (path == marker or path.startswith(marker + "/")):
+            target = path[len(marker):].lstrip("/")
+            if target in Handler.contents_tree:
+                return self._json(Handler.contents_tree[target])
+            return self._json({"message": "Not Found"}, 404)
 
         return self._json({"message": "not found"}, 404)
 
@@ -2773,6 +2789,103 @@ def test_source_isolation(base_url: str) -> None:
 
 
 # ============================================================
+# Файловая система ИИ: ls / cd / cat / pwd (раздел [31])
+# ============================================================
+
+def test_repofs(base_url: str) -> None:
+    """ИИ ходит по репозиториям как по файловой системе, только чтение."""
+    import base64
+
+    from core.github import GitHubClient
+    from core.repofs import FS_TOOLS, FsError, RepoFS
+
+    print("\n[31] файловая система репозиториев для ИИ")
+
+    def b64(text: str) -> str:
+        return base64.b64encode(text.encode("utf-8")).decode("ascii")
+
+    # Форма ответа — из документации GitHub Contents API.
+    Handler.contents_tree = {
+        "": [
+            {"name": "README.md", "type": "file", "size": 12, "sha": "sha-readme"},
+            {"name": "core", "type": "dir", "size": 0, "sha": "sha-core"},
+        ],
+        "README.md": {
+            "name": "README.md", "type": "file", "size": 12,
+            "content": b64("hello\nworld\n"), "sha": "sha-readme",
+        },
+        "core": [
+            {"name": "http.py", "type": "file", "size": 20, "sha": "sha-http"},
+        ],
+        "core/http.py": {
+            "name": "http.py", "type": "file", "size": 20,
+            "content": b64("def get():\n    return 1\n"), "sha": "sha-http",
+        },
+    }
+
+    client = GitHubClient("token", base_url)
+    fs = RepoFS(client, ["owner/repo"])
+
+    listing = fs.ls("/0/repo/repo")
+    check("ФС: ls показывает файлы и каталоги", "README.md" in listing and "core/" in listing, listing[:120])
+
+    check("ФС: ls /0/repo показывает репозиторий", "owner/repo" in fs.ls("/0/repo"))
+    check("ФС: ls / показывает владельца", "0/" in fs.ls("/"))
+
+    body = fs.cat("/0/repo/repo/README.md")
+    check("ФС: cat читает файл с номерами строк", "hello" in body and "1:" in body, body[:120])
+
+    sub = fs.ls("/0/repo/repo/core")
+    check("ФС: ls подкаталога", "http.py" in sub, sub[:120])
+
+    new_cwd = fs.cd("/0/repo/repo/core")
+    check("ФС: cd меняет каталог", new_cwd == "/0/repo/repo/core", new_cwd)
+    inside = fs.cat("http.py", cwd=new_cwd)
+    check("ФС: cat относительного пути от cwd", "return 1" in inside, inside[:120])
+
+    # Границы: ничего за пределами разрешённых репозиториев.
+    for bad, label in [
+        ("/0/repo/other/repo", "чужой репозиторий"),
+        ("/0/repo/repo/../../etc/passwd", "выход через .."),
+        ("/1/repo", "неизвестный владелец"),
+    ]:
+        try:
+            fs.ls(bad)
+            check(f"ФС: {label} отклонён", False, "исключения не было")
+        except FsError:
+            check(f"ФС: {label} отклонён", True)
+
+    # Набор инструментов для модели.
+    names = [tool["function"]["name"] for tool in FS_TOOLS]
+    check("ФС: инструменты ls/cd/cat/pwd", names == ["ls", "cd", "cat", "pwd"], str(names))
+
+    check("ФС: все инструменты только чтение (нет write/rm)",
+          not any(n in ("write", "rm", "delete", "edit") for n in names), str(names))
+
+    # Инструменты выполняет worker; ошибка становится текстом для модели.
+    from worker import Worker
+
+    class _DummySettings:
+        log_level = "warn"
+        telegram_allowed_users = (100200300,)
+
+    class _DummyTelegram:
+        def send_html(self, *a, **k):
+            return 1
+
+    worker = Worker.__new__(Worker)
+    worker.settings = _DummySettings()
+    worker.repofs = fs
+    worker.cwd = {}
+    out = worker.run_fs_tool(100200300, "ls", {"path": "/0/repo"})
+    check("ФС: worker.run_fs_tool выполняет ls", "owner/repo" in out, out[:120])
+    err = worker.run_fs_tool(100200300, "cat", {"path": "/0/repo/repo/nope.txt"})
+    check("ФС: ошибка инструмента возвращается текстом, а не падением", err.startswith("ошибка:"), err[:120])
+
+    Handler.contents_tree = {}
+
+
+# ============================================================
 # Запуск
 # ============================================================
 
@@ -2828,6 +2941,7 @@ def main() -> int:
         test_main_guard_and_summary(base)
         test_chronology(base, temp_dir)
         test_source_isolation(base)
+        test_repofs(base)
     finally:
         server.shutdown()
         server.server_close()

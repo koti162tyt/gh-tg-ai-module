@@ -30,6 +30,7 @@ from core.ai import AIClient, AIError, parse_summary
 from core.config import Settings
 from core.format import build_error_notice, build_message
 from core.github import GitHubClient, Issue
+from core.repofs import FS_TOOLS, RepoFS
 from core.state import State
 from core.telegram import TelegramClient, TelegramError
 
@@ -103,6 +104,15 @@ class Worker:
         # В памяти: при перезапуске теряется, и это приемлемо — это разговор,
         # а не действие. У настоящего контекста на диске будет отдельный ключ.
         self.history: dict[int, list[dict[str, str]]] = {}
+
+        # Виртуальная файловая система поверх GitHub: ИИ читает репозитории
+        # командами ls / cd / cat / pwd. Список репозиториев — callable,
+        # потому что автообнаружение меняет его на лету.
+        self.repofs = RepoFS(self.github, lambda: self.repos)
+
+        # Текущий каталог у каждого человека свой: один сидит в одном
+        # репозитории, другой в другом, и переходы не должны путаться.
+        self.cwd: dict[int, str] = {}
 
     # ---------- служебное ----------
 
@@ -224,8 +234,14 @@ class Worker:
             return
 
         # Свободный текст — отвечает модель. Это разговор, а не действие.
+        # Модель может листать репозитории инструментами ls / cd / cat / pwd.
         try:
-            answer = self.ai.reply(raw, history=self.history.get(sender, []))
+            answer = self.ai.reply(
+                raw,
+                history=self.history.get(sender, []),
+                tools=FS_TOOLS,
+                run_tool=lambda name, args: self.run_fs_tool(sender, name, args),
+            )
         except Exception as error:
             self.log(f"модель не ответила {sender}: {error}")
             self.send_reply(sender, f"Не смог ответить: {error}")
@@ -246,6 +262,39 @@ class Worker:
         except Exception as error:
             self.failed += 1
             self.log(f"не смог отправить ответ {chat_id}: {error}")
+
+    # ---------- инструменты файловой системы для модели ----------
+
+    def run_fs_tool(self, sender: int, name: str, args: dict) -> str:
+        """Выполняет инструмент модели: ls, cd, cat, pwd.
+
+        Только чтение: ничего не меняет в репозиториях. cd меняет лишь
+        текущий каталог пользователя в памяти, а не что-то на GitHub.
+
+        Возвращает строку — её увидит модель. Ошибка не вылетает наружу, а
+        становится текстом «ошибка: ...»: модель должна прочитать причину и
+        попробовать иначе, а не оборвать разговор.
+        """
+        cwd = self.cwd.get(sender, "/0/repo")
+        try:
+            if name == "ls":
+                return self.repofs.ls(str(args.get("path") or ""), cwd)
+            if name == "pwd":
+                return cwd
+            if name == "cd":
+                new_cwd = self.repofs.cd(str(args.get("path") or ""), cwd)
+                self.cwd[sender] = new_cwd
+                return f"текущий каталог: {new_cwd}"
+            if name == "cat":
+                return self.repofs.cat(
+                    str(args.get("path") or ""),
+                    cwd,
+                    offset=int(args.get("offset") or 1),
+                    limit=int(args.get("limit") or 200),
+                )
+            return f"неизвестный инструмент {name!r}. Доступны: ls, cd, cat, pwd"
+        except Exception as error:
+            return f"ошибка: {error}"
 
     def status_text(self) -> str:
         """Короткий отчёт для /status: живое ли, что опрашивается."""

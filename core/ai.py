@@ -44,21 +44,35 @@ GitHub, и ты пишешь короткое уведомление для ча
 КРАТКО: <суть события>
 СОВЕТ: <что стоит сделать>"""
 
-CHAT_SYSTEM_PROMPT = """Ты — помощник владельца репозитория в чате Telegram. \
+CHAT_SYSTEM_PROMPT = """Ты — помощник владельца репозиториев в чате Telegram. \
 Он пишет тебе сообщение, ты отвечаешь коротко и по существу.
+
+У тебя есть доступ к файловой системе репозиториев ТОЛЬКО НА ЧТЕНИЕ. \
+Она устроена как обычный файловый менеджер:
+  /            корень
+  /0           владелец
+  /0/repo      список репозиториев
+  /0/repo/<имя>  корень репозитория, дальше обычные каталоги и файлы
+
+Команды (инструменты), которые ты можешь вызывать:
+  ls(path)     — показать каталог
+  cd(path)     — перейти в каталог (меняет текущий для следующих команд)
+  cat(path, offset, limit) — прочитать файл с номерами строк
+  pwd()        — текущий каталог
 
 Правила:
 1. Отвечай на языке собеседника.
-2. Ты НЕ видишь содержимое его репозиториев и не выполняешь действия сам. \
-Если спрашивают про конкретный код, файл или состояние задачи — честно скажи, \
-что не видишь этого, и предложи команду, которая покажет (например, /status \
-или /fix <задача>).
+2. Если спрашивают про код, файлы или структуру — СНАЧАЛА посмотри через \
+инструменты (ls, cat), потом отвечай. Не выдумывай содержимое файлов: \
+ты видишь только то, что прочитал.
 3. Не придумывай факты о репозитории, коммитах, числах и людях. Лучше \
-«не знаю», чем выдумка.
-4. Коротко: 1–3 предложения. Без Markdown, без эмодзи.
-5. Не обещай действий, которых ты не можешь сделать. Ты умеешь: /status, \
-/stop, /start, /fix <задача> — перечисли их, если человек спрашивает, что \
-умеет бот."""
+«не знаю», чем выдумка. Если файла нет — так и скажи.
+4. Коротко: 1–5 предложений. Без Markdown, без эмодзи.
+5. Ты умеешь менять файлы только через команду /fix человека, сам \
+ничего не записываешь. Список команд: /status, /stop, /start, /fix <задача>. \
+Если человек спрашивает, что ты умеешь, — перечисли их.
+6. После того как получил данные инструментами, дай ответ человеку обычным \
+текстом, без упоминания служебных имён вызовов."""
 
 
 class AIError(RuntimeError):
@@ -89,8 +103,12 @@ class AIClient:
 
     # ---------- транспорт ----------
 
-    def complete(self, messages: list[dict[str, str]]) -> str:
-        """Возвращает текст ответа модели; падает AIError на любой проблеме."""
+    def _chat(self, messages: list[dict], tools: list[dict] | None = None) -> dict:
+        """Запрос к /chat/completions. Возвращает message первого choice.
+
+        message может содержать tool_calls — тогда текста нет, и это нормально:
+        модель просит вызвать инструмент. Разбор такого ответа — у вызывающего.
+        """
         headers = {"Content-Type": "application/json"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
@@ -102,6 +120,8 @@ class AIClient:
             "max_tokens": self.max_tokens,
             "stream": False,
         }
+        if tools:
+            payload["tools"] = tools
 
         try:
             data = request_json(
@@ -139,15 +159,22 @@ class AIClient:
         message = first.get("message") or {}
         if not isinstance(message, dict):
             message = {}
+        # finish_reason пригодится вызывающему, чтобы объяснить пустой ответ
+        # (length — обрезано по max_tokens, content_filter — заблокировано).
+        message = dict(message)
+        message["_finish_reason"] = first.get("finish_reason") or ""
+        return message
+
+    def complete(self, messages: list[dict[str, str]]) -> str:
+        """Возвращает текст ответа модели; падает AIError на любой проблеме."""
+        message = self._chat(messages)
 
         content = _content_text(message.get("content")).strip()
         if not content:
             # Пустая строка — не повод ронять модуль, но и не повод отправлять
             # пустое уведомление: форматтер возьмёт данные GitHub.
-            reason = first.get("finish_reason") or "не указана"
-            raise AIError(
-                f"модель вернула пустой ответ (finish_reason: {reason})"
-            )
+            reason = message.get("_finish_reason") or "не указана"
+            raise AIError(f"модель вернула пустой ответ (finish_reason: {reason})")
         return content
 
     @staticmethod
@@ -202,21 +229,83 @@ class AIClient:
             ]
         )
 
-    def reply(self, text: str, history: list[dict[str, str]] | None = None) -> str:
+    def reply(
+        self,
+        text: str,
+        history: list[dict[str, str]] | None = None,
+        *,
+        tools: list[dict] | None = None,
+        run_tool=None,
+        max_steps: int = 5,
+    ) -> str:
         """Отвечает на свободный текст из чата.
 
         Это отдельный разговор, а не сводка события: человек спрашивает —
-        бот отвечает. history — прошлые реплики (role/content), если есть.
-        Промпт прямо запрещает выдумывать факты о репозитории: модель не
-        знает содержимого кода, и сочинять ей нельзя.
+        бот отвечает. history — прошлые реплики (role/content).
+
+        Если переданы tools и run_tool — модель может сначала посмотреть
+        файлы репозиториев (ls, cd, cat, pwd), а потом ответить. Цикл
+        ограничен max_steps: без предела модель может бесконечно листать
+        файлы и жечь лимит GitHub.
         """
-        messages: list[dict[str, str]] = [
-            {"role": "system", "content": CHAT_SYSTEM_PROMPT}
-        ]
+        messages: list[dict] = [{"role": "system", "content": CHAT_SYSTEM_PROMPT}]
         if history:
             messages.extend(history[-8:])
         messages.append({"role": "user", "content": text})
-        return self.complete(messages)
+
+        if not tools or run_tool is None:
+            return self.complete(messages)
+
+        # ---------- цикл инструментов ----------
+        for _ in range(max_steps):
+            message = self._chat(messages, tools=tools)
+            calls = message.get("tool_calls") or []
+            content = _content_text(message.get("content")).strip()
+
+            if not calls:
+                if content:
+                    return content
+                raise AIError("модель вернула пустой ответ")
+
+            # Модель попросила инструменты: сохраняем её ход и отдаём
+            # результаты. Содержимое content бывает пустым — это норма.
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": content or "",
+                    "tool_calls": calls,
+                }
+            )
+            for call in calls:
+                function = call.get("function") or {}
+                name = str(function.get("name") or "")
+                raw_args = function.get("arguments") or "{}"
+                try:
+                    args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+                except (json.JSONDecodeError, TypeError):
+                    args = {}
+                try:
+                    result = run_tool(name, args)
+                except Exception as error:  # noqa: BLE001 — текст ошибки идёт модели
+                    result = f"ошибка: {error}"
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call.get("id") or name,
+                        "content": str(result)[:8000],
+                    }
+                )
+
+        # Шаги кончились: просим финальный ответ уже без инструментов,
+        # чтобы модель не могла уйти в новый круг.
+        messages.append(
+            {
+                "role": "user",
+                "content": "Инструменты больше недоступны. Ответь по тому, что уже узнал.",
+            }
+        )
+        answer = self.complete(messages)
+        return answer
 
 
 def build_user_prompt(issue: Issue, language: str = "ru") -> str:
