@@ -89,6 +89,7 @@ class State:
         recent: dict[str, int] | None = None,
         inbox: dict | None = None,
         actions: dict | None = None,
+        pending: dict | None = None,
     ) -> None:
         self.path = path
         self.sent: dict[str, int] = sent or {}
@@ -106,6 +107,11 @@ class State:
         # оказаться в «всё выключено» без ведома владельца.
         # actions = {"enabled": bool, "since": int, "by": int}
         self.actions: dict = actions if actions is not None else {}
+        # Подтверждения (Р-16): plan_id -> {plan_id, created, expires_at, repo,
+        # branch, title, actions, message_id, chat_id, status}. Живёт на диске,
+        # чтобы пережить перезапуск панели; срок 30 минут проверяется по
+        # абсолютному expires_at, а не таймером.
+        self.pending: dict = pending if pending is not None else {}
         self.dirty = False
 
     # ---------- загрузка и сохранение ----------
@@ -183,7 +189,24 @@ class State:
                 except (TypeError, ValueError):
                     continue
 
-        state = cls(path, cleaned, recent, inbox, actions)
+        pending_raw = data.get("pending")
+        pending: dict = {}
+        if isinstance(pending_raw, dict):
+            for plan_id, item in pending_raw.items():
+                if not isinstance(item, dict):
+                    continue
+                entry = dict(item)
+                entry["plan_id"] = str(plan_id)
+                try:
+                    if entry.get("expires_at") is not None:
+                        entry["expires_at"] = int(entry["expires_at"])
+                    if entry.get("created") is not None:
+                        entry["created"] = int(entry["created"])
+                except (TypeError, ValueError):
+                    continue
+                pending[str(plan_id)] = entry
+
+        state = cls(path, cleaned, recent, inbox, actions, pending)
         # Чистим сразу при загрузке, а не только в save(): save() выходит
         # раньше самой чистки, если dirty=False, и файл с просроченными
         # записями оставался бы расти. При загрузке модуль всё равно
@@ -207,6 +230,7 @@ class State:
             "recent": self.recent,
             "inbox": self.inbox,
             "actions": self.actions,
+            "pending": self.pending,
         }
 
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -305,6 +329,66 @@ class State:
             self.sent = kept
             self.recent = recent
             self.dirty = True
+
+    # ---------- подтверждения правок (Р-16) ----------
+
+    PENDING_TTL_SECONDS = 1800   # 30 минут; срок абсолютный, не продлевается
+    MAX_PENDING = 5              # сколько планов может висеть одновременно
+
+    def add_pending(self, plan_id: str, entry: dict) -> None:
+        """Кладёт план на подтверждение с абсолютным expires_at.
+
+        Срок не продлевается: план, который ждал ответа час, — это план для
+        ситуации, которая уже изменилась. Просроченные снимаются при чтении
+        (get_pending) и при чистке (prune_pending).
+        """
+        now = int(time.time())
+        entry = dict(entry)
+        entry["plan_id"] = str(plan_id)
+        entry["created"] = now
+        entry["expires_at"] = now + self.PENDING_TTL_SECONDS
+        self.pending[str(plan_id)] = entry
+        self.prune_pending()
+        self.dirty = True
+        self.save()
+
+    def get_pending(self, plan_id: str) -> dict | None:
+        """Живой план или None. Просроченный при этом снимается."""
+        entry = self.pending.get(str(plan_id))
+        if not entry:
+            return None
+        expires = int(entry.get("expires_at") or 0)
+        if expires and expires <= int(time.time()):
+            self.pending.pop(str(plan_id), None)
+            self.dirty = True
+            self.save()
+            return None
+        return entry
+
+    def drop_pending(self, plan_id: str) -> None:
+        if self.pending.pop(str(plan_id), None) is not None:
+            self.dirty = True
+            self.save()
+
+    def prune_pending(self) -> None:
+        """Снимает просроченные планы, затем лишние по количеству."""
+        now = int(time.time())
+        expired = [
+            key for key, entry in self.pending.items()
+            if int(entry.get("expires_at") or 0) <= now
+        ]
+        for key in expired:
+            self.pending.pop(key, None)
+            self.dirty = True
+
+        if len(self.pending) > self.MAX_PENDING:
+            oldest = sorted(
+                self.pending.items(),
+                key=lambda item: (int(item[1].get("created") or 0), item[0]),
+            )[: len(self.pending) - self.MAX_PENDING]
+            for key, _ in oldest:
+                self.pending.pop(key, None)
+                self.dirty = True
 
     @property
     def size(self) -> int:

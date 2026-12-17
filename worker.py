@@ -26,11 +26,20 @@ MODULE_ROOT = os.path.dirname(os.path.abspath(__file__))
 if MODULE_ROOT not in sys.path:
     sys.path.insert(0, MODULE_ROOT)
 
-from core.ai import AIClient, AIError, parse_summary
+from core.ai import AIClient, AIError, FIX_SYSTEM_PROMPT, parse_summary
 from core.config import Settings
 from core.format import build_error_notice, build_message
 from core.github import GitHubClient, Issue
-from core.repofs import FS_TOOLS, RepoFS
+from core.repofs import (
+    FS_TOOLS,
+    Draft,
+    FsError,
+    RepoFS,
+    discard_draft,
+    edit_file,
+    show_draft,
+    write_file,
+)
 from core.state import State
 from core.telegram import TelegramClient, TelegramError
 
@@ -114,6 +123,11 @@ class Worker:
         # репозитории, другой в другом, и переходы не должны путаться.
         self.cwd: dict[int, str] = {}
 
+        # Черновик правок у каждого человека свой: ИИ копит write_file/edit_file
+        # в памяти, пока не опубликуем в ветку и PR. Так человек видит сводку
+        # до того, как что-то уедет в GitHub.
+        self.drafts: dict[int, Draft] = {}
+
     # ---------- служебное ----------
 
     def log(self, message: str) -> None:
@@ -162,11 +176,37 @@ class Worker:
             if str(update_id) in inbox.get("ids", {}):
                 continue
 
+            callback = item.get("callback_query")
+            if callback:
+                # Нажатие кнопки подтверждения. Автор — callback.from, а не
+                # message.from: у нажатия своего message нет.
+                cb_id = callback.get("id")
+                cb_from = (callback.get("from") or {}).get("id")
+                cb_data = str(callback.get("data") or "")
+                if cb_id:
+                    try:
+                        self.telegram.answer_callback(str(cb_id), "Обрабатываю")
+                    except Exception:
+                        pass
+                if cb_from is not None:
+                    if not self.allowed_user(cb_from):
+                        self.log(f"кнопка от {cb_from} отклонена: нет в белом списке")
+                    else:
+                        accepted += 1
+                        try:
+                            self.handle_callback(int(cb_from), cb_data)
+                        except Exception as error:
+                            self.failed += 1
+                            self.log(f"не смог обработать кнопку от {cb_from}: {error}")
+                inbox.setdefault("ids", {})[str(update_id)] = int(time.time())
+                inbox["offset"] = max(int(inbox.get("offset") or 0), update_id)
+                self.state.dirty = True
+                self.state.save()
+                continue
+
             message = item.get("message") or {}
             sender = (message.get("from") or {}).get("id")
             if sender is None:
-                # Служебные обновления без автора (например, callback_query
-                # разбирается отдельно) пока пропускаем.
                 continue
 
             if not self.allowed_user(sender):
@@ -225,12 +265,27 @@ class Worker:
             return
 
         if command == "/fix":
-            # Действия в GitHub ещё не подключены к разговору.
-            self.send_reply(
-                sender,
-                "Команда /fix пока не исполняется: слой действий ещё не подключён к чату. "
-                "Доступны: /status, /stop, /start.",
-            )
+            if not self.state.actions_enabled():
+                self.send_reply(sender, "Действия остановлены (/stop). Включи: /start, потом повтори /fix.")
+                return
+            task = raw[len(command):].strip()
+            if not task:
+                self.send_reply(sender, "Напиши задачу после команды: /fix почини опечатку в README")
+                return
+            self.handle_fix(sender, task)
+            return
+
+        if command == "/draft":
+            self.send_reply(sender, self.show_draft_text(sender))
+            return
+
+        if command == "/cancel":
+            self.drafts.pop(sender, None)
+            self.send_reply(sender, "Черновик правок очищен. В GitHub ничего не уходило.")
+            return
+
+        if command == "/publish":
+            self.publish_draft(sender)
             return
 
         # Свободный текст — отвечает модель. Это разговор, а не действие.
@@ -255,6 +310,154 @@ class Worker:
         self.history[sender] = self.history[sender][-8:]
         self.send_reply(sender, answer)
 
+    # ---------- /fix: правки ИИ и публикация в ветку ----------
+
+    def handle_fix(self, sender: int, task: str) -> None:
+        """Просит модель сделать правки в черновике, потом публикует в ветку и PR.
+
+        Правки идут только в черновик (в памяти), GitHub не трогается, пока
+        модель не закончит. После публикации — сводка с кнопками «Да/Нет»;
+        мердж в main только по «Да» и зелёному CI (Р-13, Р-16).
+        """
+        self.drafts[sender] = Draft()
+        self.send_reply(sender, "Берусь. Читаю репозиторий и правлю файлы...")
+
+        try:
+            answer = self.ai.reply(
+                task,
+                history=[],
+                tools=FS_TOOLS,
+                run_tool=lambda name, args: self.run_fs_tool(sender, name, args),
+                system=FIX_SYSTEM_PROMPT,
+                max_steps=12,
+            )
+        except Exception as error:
+            self.log(f"/fix модель не ответила {sender}: {error}")
+            self.send_reply(sender, f"Модель не смогла: {error}")
+            return
+
+        draft = self.drafts.get(sender)
+        if draft is None or draft.empty:
+            self.send_reply(
+                sender,
+                "Готово, но правок нет: модель ничего не изменила. Ответ:\n" + answer[:1500],
+            )
+            return
+
+        self.send_reply(sender, answer[:1500])
+        self.publish_draft(sender)
+
+    def show_draft_text(self, sender: int) -> str:
+        draft = self.drafts.get(sender)
+        if draft is None or draft.empty:
+            return "Черновик пуст — правок нет."
+        lines = [f"Черновик ({draft.repo}):"]
+        for path, content in sorted(draft.files.items()):
+            lines.append(f"  {path} — {len(content)} символов")
+        lines.append("Опубликовать: /publish. Очистить: /cancel")
+        return "\n".join(lines)
+
+    def publish_draft(self, sender: int) -> None:
+        """Публикует черновик: ветка ai/*, один коммит, PR, сводка с кнопками."""
+        draft = self.drafts.get(sender)
+        if draft is None or draft.empty:
+            self.send_reply(sender, "Черновик пуст — публиковать нечего.")
+            return
+        if not self.state.actions_enabled():
+            self.send_reply(sender, "Действия остановлены (/stop). Включи: /start.")
+            return
+
+        repo = draft.repo
+        branch = f"ai/fix-{time.strftime('%m%d-%H%M%S')}"
+        title = f"Правка ИИ: {', '.join(list(draft.files)[:3])}"
+
+        try:
+            # Ветка от default-ветки репозитория. Если имя занято — берём его.
+            default_branch = self.repofs._branch(repo)
+            try:
+                self.github.create_branch(repo, branch, from_branch=default_branch)
+            except Exception as error:
+                if "уже существует" not in str(error):
+                    raise
+            commit_sha = self.github.commit_files(
+                repo, branch, draft.files,
+                "ИИ: правка из чата\n\n" + ", ".join(sorted(draft.files)),
+            )
+            number = self.github.open_pull(
+                repo, title=title, head=branch, base=default_branch,
+                body="Правка, предложенная ИИ из Telegram.\n\nФайлы: " + ", ".join(sorted(draft.files)),
+            )
+        except Exception as error:
+            self.failed += 1
+            self.log(f"публикация черновика не удалась: {error}")
+            self.send_reply(sender, f"Не смог опубликовать: {error}")
+            return
+
+        self.drafts[sender] = Draft()
+
+        # Сводка перед мерджем (Р-13): файлы, строки, статус проверок.
+        try:
+            summary = self.github.summarize_pull(repo, number).as_text()
+        except Exception as error:
+            summary = f"PR #{number} создан, сводка недоступна: {error}"
+
+        plan_id = str(time.time_ns())
+        entry = {
+            "repo": repo, "branch": branch, "pr": number, "title": title,
+            "files": sorted(draft.files), "commit": commit_sha, "sender": sender,
+        }
+        self.state.add_pending(plan_id, entry)
+
+        text = (
+            f"Готово. PR #{number} в {repo}\n"
+            f"Ветка: {branch}\n"
+            f"{summary}\n\n"
+            "Слить в main? Ответь кнопкой (действует 30 минут)."
+        )
+        try:
+            self.telegram.send_with_markup(
+                text,
+                [[("Да, слить", f"ok:{plan_id}"), ("Нет", f"no:{plan_id}")]],
+                to=sender,
+            )
+        except Exception as error:
+            self.log(f"сводка с кнопками не отправлена: {error}")
+            self.send_reply(sender, text)
+
+    def handle_callback(self, sender: int, data: str) -> None:
+        """Нажатие кнопки под сводкой: ok:<plan_id> или no:<plan_id>."""
+        if ":" not in data:
+            return
+        action, plan_id = data.split(":", 1)
+
+        entry = self.state.get_pending(plan_id)
+        if entry is None:
+            self.send_reply(sender, "Этот план истёк или уже выполнен. Отправь /fix ещё раз.")
+            return
+        if int(entry.get("sender") or 0) not in (0, sender):
+            self.send_reply(sender, "Этот план создан другим человеком.")
+            return
+
+        if action == "no":
+            self.state.drop_pending(plan_id)
+            self.send_reply(sender, f"Ок, PR #{entry.get('pr')} не сливаю. Ветка осталась, можно закрыть вручную.")
+            return
+
+        if action == "ok":
+            if not self.state.actions_enabled():
+                self.send_reply(sender, "Действия остановлены (/stop). Сначала /start.")
+                return
+            repo = str(entry.get("repo"))
+            number = int(entry.get("pr") or 0)
+            try:
+                result = self.github.merge_pull(repo, number)
+            except Exception as error:
+                self.log(f"мердж PR #{number} отклонён: {error}")
+                self.send_reply(sender, f"Мердж отклонён: {error}")
+                return
+            self.state.drop_pending(plan_id)
+            self.send_reply(sender, f"PR #{number} смерджен в main. Коммит {str(result)[:10]}")
+
     def send_reply(self, chat_id: int, text: str) -> None:
         """Отправляет ответ в личку одному человеку. Ошибка не роняет тик.
 
@@ -271,16 +474,18 @@ class Worker:
     # ---------- инструменты файловой системы для модели ----------
 
     def run_fs_tool(self, sender: int, name: str, args: dict) -> str:
-        """Выполняет инструмент модели: ls, cd, cat, pwd.
+        """Выполняет инструмент модели: ls/cd/cat/pwd и write_file/edit_file.
 
-        Только чтение: ничего не меняет в репозиториях. cd меняет лишь
-        текущий каталог пользователя в памяти, а не что-то на GitHub.
+        Чтение идёт в GitHub, запись — в черновик пользователя (в памяти), а
+        не в репозиторий сразу. Публикация черновика в ветку и PR — отдельный
+        шаг по команде /fix; мердж в main требует подтверждения (Р-13, Р-16).
 
         Возвращает строку — её увидит модель. Ошибка не вылетает наружу, а
         становится текстом «ошибка: ...»: модель должна прочитать причину и
         попробовать иначе, а не оборвать разговор.
         """
         cwd = self.cwd.get(sender, "/0/repo")
+        draft = self.drafts.setdefault(sender, Draft())
         try:
             if name == "ls":
                 return self.repofs.ls(str(args.get("path") or ""), cwd)
@@ -297,7 +502,30 @@ class Worker:
                     offset=int(args.get("offset") or 1),
                     limit=int(args.get("limit") or 200),
                 )
-            return f"неизвестный инструмент {name!r}. Доступны: ls, cd, cat, pwd"
+            if name == "write_file":
+                return write_file(
+                    self.repofs, draft,
+                    str(args.get("path") or ""),
+                    str(args.get("content") or ""),
+                    cwd,
+                )
+            if name == "edit_file":
+                return edit_file(
+                    self.repofs, draft,
+                    str(args.get("path") or ""),
+                    str(args.get("old_text") or ""),
+                    str(args.get("new_text") or ""),
+                    cwd,
+                    bool(args.get("replace_all")),
+                )
+            if name == "show_draft":
+                return show_draft(draft)
+            if name == "discard_draft":
+                return discard_draft(draft)
+            return (
+                f"неизвестный инструмент {name!r}. "
+                "Доступны: ls, cd, cat, pwd, write_file, edit_file, show_draft, discard_draft"
+            )
         except Exception as error:
             return f"ошибка: {error}"
 

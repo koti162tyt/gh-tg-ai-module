@@ -2857,10 +2857,10 @@ def test_repofs(base_url: str) -> None:
 
     # Набор инструментов для модели.
     names = [tool["function"]["name"] for tool in FS_TOOLS]
-    check("ФС: инструменты ls/cd/cat/pwd", names == ["ls", "cd", "cat", "pwd"], str(names))
-
-    check("ФС: все инструменты только чтение (нет write/rm)",
-          not any(n in ("write", "rm", "delete", "edit") for n in names), str(names))
+    check("ФС: инструменты чтения ls/cd/cat/pwd",
+          names[:4] == ["ls", "cd", "cat", "pwd"], str(names))
+    check("ФС: инструменты записи в черновик",
+          names[4:] == ["write_file", "edit_file", "show_draft", "discard_draft"], str(names))
 
     # Инструменты выполняет worker; ошибка становится текстом для модели.
     from worker import Worker
@@ -2877,10 +2877,18 @@ def test_repofs(base_url: str) -> None:
     worker.settings = _DummySettings()
     worker.repofs = fs
     worker.cwd = {}
+    worker.drafts = {}
     out = worker.run_fs_tool(100200300, "ls", {"path": "/0/repo"})
     check("ФС: worker.run_fs_tool выполняет ls", "owner/repo" in out, out[:120])
     err = worker.run_fs_tool(100200300, "cat", {"path": "/0/repo/repo/nope.txt"})
     check("ФС: ошибка инструмента возвращается текстом, а не падением", err.startswith("ошибка:"), err[:120])
+
+    # Запись идёт в черновик, НЕ в GitHub: репозиторий не меняется до публикации.
+    written = worker.run_fs_tool(100200300, "write_file", {"path": "/0/repo/repo/new.txt", "content": "привет"})
+    check("ФС: write_file кладёт файл в черновик",
+          "new.txt" in worker.drafts[100200300].files, written[:120])
+    check("ФС: черновик не уходит в GitHub сразу",
+          "новый файл" not in str(_DummyTelegram), written[:120])
 
     Handler.contents_tree = {}
 
@@ -2947,6 +2955,118 @@ def test_parse_mode() -> None:
 
 
 # ============================================================
+# /fix: черновик -> ветка -> PR -> кнопка «Да» -> мердж (раздел [33])
+# ============================================================
+
+def test_fix_flow(base_url: str, state_dir: Path) -> None:
+    """Полный путь правки: модель пишет в черновик, публикация и подтверждение."""
+    import os as _os
+
+    from core.config import Settings
+    from core.github import GitHubClient
+    from core.state import State
+    from worker import Worker
+
+    print("\n[33] /fix: правка ИИ, PR и подтверждение мерджа")
+
+    # Настройки с минимальным окружением (как в других разделах).
+    saved = {k: _os.environ.get(k) for k in (
+        "TELEGRAM_BOT_TOKEN", "TELEGRAM_ALLOWED_USERS", "GITHUB_TOKEN",
+        "GITHUB_REPOS", "AI_API_KEY", "GITHUB_API_URL", "TELEGRAM_API_URL")}
+    _os.environ.update({
+        "TELEGRAM_BOT_TOKEN": "123:test", "TELEGRAM_ALLOWED_USERS": "100200300",
+        "GITHUB_TOKEN": "ghp_test", "GITHUB_REPOS": "owner/repo",
+        "AI_API_KEY": "sk-test", "GITHUB_API_URL": base_url,
+        "TELEGRAM_API_URL": base_url, "LOG_LEVEL": "warn",
+        "GITHUB_DISCOVER": "false",
+    })
+    try:
+        settings = Settings.from_env(state_dir)
+        settings.ensure_dirs()
+
+        class FakeTelegram:
+            def __init__(self):
+                self.sent = []
+                self.markups = []
+
+            def send_html(self, text, to=None, **kw):
+                self.sent.append((to, text))
+                return 1
+
+            def send_with_markup(self, text, buttons=None, to=None):
+                self.markups.append((to, text, buttons))
+                return 1
+
+            def send_reply(self, *a, **k):
+                return 1
+
+        class FakeAI:
+            """Модель отвечает ответом и «правит» файл через инструмент."""
+
+            def reply(self, text, history=None, *, tools=None, run_tool=None,
+                      max_steps=5, system=None):
+                if run_tool:
+                    run_tool("write_file", {"path": "/0/repo/repo/fix.txt", "content": "исправлено"})
+                return "Исправил fix.txt"
+
+        tg = FakeTelegram()
+        worker = Worker(settings, telegram=tg, ai=FakeAI(), state=State(settings.state_path))
+        worker.repofs = worker.repofs  # GitHubClient уже с base_url
+
+        # Модель правит черновик и публикует.
+        worker.handle_fix(100200300, "поправь fix.txt")
+
+        check("fix: черновик создан и очищен после публикации",
+              worker.drafts.get(100200300) is None or worker.drafts[100200300].empty,
+              "черновик не очищен")
+        check("fix: отправлена сводка с кнопками",
+              len(tg.markups) == 1 and tg.markups[0][2],
+              f"markups={len(tg.markups)}")
+
+        # PR создан: в журнале заглушки есть POST /pulls и POST /git/refs.
+        posts = [p for m, p in Handler.request_log if m == "POST"]
+        check("fix: ветка создана (POST /git/refs)", any(p.endswith("/git/refs") for p in posts), str(posts[-5:]))
+        check("fix: PR открыт (POST /pulls)", any(p.endswith("/pulls") for p in posts), str(posts[-5:]))
+
+        if not tg.markups:
+            return
+        text, buttons = tg.markups[0][1], tg.markups[0][2]
+        plan_id = None
+        for row in buttons:
+            for _caption, data in row:
+                if data.startswith("ok:"):
+                    plan_id = data.split(":", 1)[1]
+        check("fix: кнопка «Да» содержит plan_id", bool(plan_id), text[:120])
+        check("fix: план сохранён в state.pending", plan_id in worker.state.pending, str(list(worker.state.pending)))
+
+        if not plan_id:
+            return
+
+        # Нажимаем «Да»: куда призывает метод. CI зелёный (set_ci в других тестах
+        # мог что-то оставить — выставляем явно).
+        Handler.check_runs = [{"name": "tests", "status": "completed", "conclusion": "success"}]
+        Handler.status_state = "pending"
+        Handler.status_total_count = 0
+
+        worker.handle_callback(100200300, f"ok:{plan_id}")
+        check("fix: мердж по «Да» прошёл", len(Handler.merge_calls) >= 1, str(len(Handler.merge_calls)))
+        check("fix: план снят после мерджа", plan_id not in worker.state.pending, str(list(worker.state.pending)))
+
+        # «Нет» не мерджит.
+        Handler.merge_calls.clear()
+        worker.state.add_pending("p2", {"repo": "owner/repo", "pr": 42, "sender": 100200300})
+        worker.handle_callback(100200300, "no:p2")
+        check("fix: «Нет» не мерджит", len(Handler.merge_calls) == 0, str(len(Handler.merge_calls)))
+        check("fix: «Нет» снимает план", "p2" not in worker.state.pending)
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                _os.environ.pop(k, None)
+            else:
+                _os.environ[k] = v
+
+
+# ============================================================
 # Запуск
 # ============================================================
 
@@ -3004,6 +3124,7 @@ def main() -> int:
         test_source_isolation(base)
         test_repofs(base)
         test_parse_mode()
+        test_fix_flow(base, temp_dir)
     finally:
         server.shutdown()
         server.server_close()

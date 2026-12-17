@@ -37,6 +37,14 @@ MAX_CAT_LINES = 200
 # их читаем через git blobs. 1 МБ — предел contents API.
 CONTENTS_SIZE_LIMIT = 1_000_000
 
+# Примерно столько символов правок модель может накопить за разговор до
+# публикации. Файл на 50 КБ целиком в контексте бессмысленен: модель его не
+# удержит, а токены съест весь ответ.
+MAX_DRAFT_CHARS = 60_000
+# Сколько файлов можно менять за одну задачу. Больше — это уже не правка,
+# а переписывание проекта; такое лучше делать осознанно и по частям.
+MAX_DRAFT_FILES = 20
+
 
 class FsError(RuntimeError):
     """Ошибка в виртуальной файловой системе: понятный текст для модели."""
@@ -257,6 +265,151 @@ class RepoFS:
 
 
 # ============================================================
+# Черновики правок: ИИ пишет в память, пока не опубликуем в ветку
+# ============================================================
+#
+# Модель не коммитит напрямую. Все write_file / edit_file складываются в
+# черновик (текст файла целиком). Публикация — отдельный шаг: ветка ai/*,
+# один коммит, PR, сводка, подтверждение. Так человек видит, что изменится,
+# до того как что-то уедет в GitHub (Р-13).
+#
+# Черновик — не «новая версия файла в ФС»: read-команды (cat/ls) по-прежнему
+# читают репозиторий. Это намеренно: модель должна отличать, что она уже
+# записала, от того, что лежит в ветке по умолчанию. Прочитать свой
+# черновик можно через show_draft.
+
+class Draft:
+    """Накопленные правки одного разговора: путь в репозитории -> текст."""
+
+    def __init__(self) -> None:
+        self.files: dict[str, str] = {}
+        self.repo: str = ""
+
+    @property
+    def empty(self) -> bool:
+        return not self.files
+
+    def set(self, repo: str, path: str, content: str) -> None:
+        if self.repo and repo != self.repo:
+            raise FsError(
+                "черновик уже содержит правки для " + self.repo +
+                ": за один заход правим один репозиторий"
+            )
+        if not path:
+            raise FsError("не указан путь файла")
+        if path.startswith("/") or ".." in path.split("/"):
+            raise FsError(f"недопустимый путь {path!r}: нужен путь внутри репозитория")
+        if len(self.files) >= MAX_DRAFT_FILES and path not in self.files:
+            raise FsError(
+                f"в черновике уже {MAX_DRAFT_FILES} файлов — больше за раз нельзя"
+            )
+        total = sum(len(v) for v in self.files.values()) - len(self.files.get(path, "")) + len(content)
+        if total > MAX_DRAFT_CHARS:
+            raise FsError(
+                f"черновик больше {MAX_DRAFT_CHARS} символов — правка слишком большая, "
+                "разбей задачу"
+            )
+        self.repo = repo
+        self.files[path] = content
+
+    def clear(self) -> None:
+        self.files.clear()
+        self.repo = ""
+
+
+def _draft_path(fs: "RepoFS", path: str, cwd: str, draft: "Draft") -> tuple[str, str]:
+    """Возвращает (repo, путь внутри репозитория) для черновика."""
+    parts = fs._split(path, cwd)
+    repo, sub = fs._repo_of(parts)
+    if not sub:
+        raise FsError("это корень репозитория, а не файл: укажи путь к файлу")
+    return repo, "/".join(sub)
+
+
+def write_file(fs: "RepoFS", draft: "Draft", path: str, content: str, cwd: str = "/0/repo") -> str:
+    """Записывает файл целиком в черновик (не в GitHub)."""
+    repo, rel = _draft_path(fs, path, cwd, draft)
+    if content is None:
+        content = ""
+    draft.set(repo, rel, str(content))
+    return f"черновик: {rel} записан ({len(str(content))} символов). Пока не в GitHub — опубликуй или отмени."
+
+
+def edit_file(
+    fs: "RepoFS",
+    draft: "Draft",
+    path: str,
+    old_text: str,
+    new_text: str,
+    cwd: str = "/0/repo",
+    replace_all: bool = False,
+) -> str:
+    """Заменяет фрагмент в черновике файла (или в текущей версии из репозитория).
+
+    Правило: old_text должен встречаться ровно один раз, если replace_all
+    не задан. Иначе непонятно, что именно править, и модель не должна
+    угадывать.
+    """
+    repo, rel = _draft_path(fs, path, cwd, draft)
+    if not old_text:
+        raise FsError("old_text пуст — для нового файла используй write_file")
+
+    if rel in draft.files:
+        source = draft.files[rel]
+    else:
+        # Берём текущий текст из ветки по умолчанию, без заголовка cat и
+        # номеров строк: иначе замену модель посчитает неверно.
+        source = fs.read_raw(repo, rel)
+
+    count = source.count(old_text)
+    if count == 0:
+        raise FsError("old_text не найден в файле — прочитай файл (cat) и возьми точный фрагмент")
+    if count > 1 and not replace_all:
+        raise FsError(
+            f"old_text встречается {count} раз — уточни фрагмент или укажи replace_all=true"
+        )
+    updated = source.replace(old_text, new_text, -1 if replace_all else 1)
+    draft.set(repo, rel, updated)
+    return f"черновик: {rel} изменён (заменено {count if replace_all else 1} вхождений). Пока не в GitHub."
+
+
+def show_draft(draft: "Draft") -> str:
+    """Показывает, что лежит в черновике, для модели."""
+    if draft.empty:
+        return "черновик пуст — правок ещё нет"
+    lines = [f"черновик репозитория {draft.repo}:"] + [
+        f"  {path}  ({len(content)} символов)" for path, content in sorted(draft.files.items())
+    ]
+    return "\n".join(lines)
+
+
+def discard_draft(draft: "Draft") -> str:
+    """Очищает черновик: неопубликованные правки пропадают."""
+    draft.clear()
+    return "черновик очищен — правок больше нет"
+
+
+def read_raw(fs: "RepoFS", repo: str, path: str, branch: str | None = None) -> str:
+    """Читает файл как чистый текст, без заголовка и номеров строк."""
+    target = branch or fs._branch(repo)
+    try:
+        data = fs.github._get(f"/repos/{repo}/contents/{path}", {"ref": target})
+    except Exception as error:
+        raise FsError(f"не удалось прочитать {path}: {error}") from error
+    if isinstance(data, list):
+        raise FsError(f"{path} — каталог, а не файл")
+    content_b64 = data.get("content") or ""
+    try:
+        raw = base64.b64decode(content_b64.replace("\n", ""), validate=False)
+    except (binascii.Error, ValueError) as error:
+        raise FsError(f"содержимое {path} не декодируется: {error}") from error
+    return raw.decode("utf-8", errors="replace")
+
+
+RepoFS.read_raw = lambda self, repo, path, branch=None: read_raw(self, repo, path, branch)
+
+
+# ============================================================
 # Инструменты для модели (формат OpenAI function calling)
 # ============================================================
 
@@ -320,6 +473,62 @@ FS_TOOLS = [
         "function": {
             "name": "pwd",
             "description": "Показать текущий каталог.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "write_file",
+            "description": (
+                "Записать файл ЦЕЛИКОМ в черновик правок (не в GitHub сразу). "
+                "Используй для новых файлов и для полной перезаписи. "
+                "После правок публикация в ветку и PR делается отдельно."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Путь к файлу"},
+                    "content": {"type": "string", "description": "Полный текст файла"},
+                },
+                "required": ["path", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "edit_file",
+            "description": (
+                "Заменить фрагмент в файле черновика. old_text должен встречаться "
+                "ровно один раз (или укажи replace_all). Прочитай файл через cat, "
+                "чтобы взять точный текст фрагмента."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Путь к файлу"},
+                    "old_text": {"type": "string", "description": "Что заменить (точный текст)"},
+                    "new_text": {"type": "string", "description": "На что заменить"},
+                    "replace_all": {"type": "boolean", "description": "Заменить все вхождения"},
+                },
+                "required": ["path", "old_text", "new_text"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "show_draft",
+            "description": "Показать, какие файлы уже изменены в черновике правок.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "discard_draft",
+            "description": "Очистить черновик правок: все неопубликованные изменения будут потеряны.",
             "parameters": {"type": "object", "properties": {}},
         },
     },
