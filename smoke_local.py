@@ -2885,6 +2885,47 @@ def test_repofs(base_url: str) -> None:
     Handler.contents_tree = {}
 
 
+def test_parse_mode() -> None:
+    """Уведомления — HTML, ответы модели — обычным текстом, без разметки.
+
+    Раньше send_html всегда передавал HTML. Ответ модели с «<» или «&»
+    ломал разметку, и Telegram отвечал 400 «can't parse entities».
+    Заменять parse_mode на несуществующий «NONE» нельзя — Telegram знает
+    только HTML, MarkdownV2 и Markdown. Правильно: для обычного текста
+    поле не передавать вовсе.
+    """
+    from core.telegram import TelegramClient
+
+    print("\n[32] разметка ответов: HTML только для уведомлений")
+
+    class Fake(TelegramClient):
+        def __init__(self):
+            super().__init__("token", (100200300,), "http://127.0.0.1:1")
+            self.sent = []
+
+        def _call(self, method, payload=None, *, timeout=None):
+            self.sent.append(payload or {})
+            return {"ok": True, "result": {"message_id": 1}}
+
+    fake = Fake()
+    fake.send_html("уведомление <b>жирным</b>")
+    check("уведомление уходит с parse_mode=HTML",
+          fake.sent[-1].get("parse_mode") == "HTML", str(fake.sent[-1].get("parse_mode")))
+
+    fake.send_html("ответ модели: a < b & c", parse_mode=None)
+    check("обычный текст без parse_mode",
+          "parse_mode" not in fake.sent[-1], str(fake.sent[-1].keys()))
+
+    fake.send_html("markdown-режим", parse_mode="MarkdownV2")
+    check("parse_mode можно переопределить",
+          fake.sent[-1].get("parse_mode") == "MarkdownV2", str(fake.sent[-1].get("parse_mode")))
+
+    # В исходнике не должно остаться несуществующего режима NONE.
+    source = (MODULE_ROOT / "core" / "telegram.py").read_text(encoding="utf-8")
+    check("в коде нет parse_mode=NONE",
+          '"NONE"' not in source, "найден недопустимый Telegram parse_mode")
+
+
 # ============================================================
 # Запуск
 # ============================================================
@@ -2942,6 +2983,7 @@ def main() -> int:
         test_chronology(base, temp_dir)
         test_source_isolation(base)
         test_repofs(base)
+        test_parse_mode()
     finally:
         server.shutdown()
         server.server_close()

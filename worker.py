@@ -256,9 +256,14 @@ class Worker:
         self.send_reply(sender, answer)
 
     def send_reply(self, chat_id: int, text: str) -> None:
-        """Отправляет ответ в личку одному человеку. Ошибка не роняет тик."""
+        """Отправляет ответ в личку одному человеку. Ошибка не роняет тик.
+
+        parse_mode=None: это обычный текст, а не наша HTML-разметка. В ответе
+        модели или команды встречаются «<», «&» и прочее — с разметкой
+        Telegram ответил бы 400 «can't parse entities».
+        """
         try:
-            self.telegram.send_html(text, to=chat_id)
+            self.telegram.send_html(text, to=chat_id, parse_mode=None)
         except Exception as error:
             self.failed += 1
             self.log(f"не смог отправить ответ {chat_id}: {error}")

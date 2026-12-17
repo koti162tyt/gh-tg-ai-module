@@ -184,7 +184,9 @@ class TelegramClient:
 
     # ---------- отправка ----------
 
-    def send_html(self, text: str, to: int | None = None) -> int:
+    def send_html(
+        self, text: str, to: int | None = None, *, parse_mode: str | None = "HTML"
+    ) -> int:
         """Отправляет сообщение каждому получателю в личку.
 
         Возвращает число успешных доставок: по нему worker решает, что
@@ -194,6 +196,12 @@ class TelegramClient:
         Ошибка одного получателя не мешает остальным: у кого-то может не
         быть открытого диалога с ботом (Telegram требует, чтобы человек
         первым написал боту), и это не повод не слать остальным.
+
+        parse_mode=None — обычный текст: поле вообще не передаётся.
+        Это нужно для ответов модели и команд: там могут встретиться
+        «<» или «&», и с разметкой Telegram ответил бы 400 Bad Request
+        «can't parse entities». Уведомления же собраны нашим форматтером
+        и экранированы, для них остаётся HTML.
         """
         targets = (int(to),) if to is not None else self.recipients
         if not targets:
@@ -208,9 +216,10 @@ class TelegramClient:
                 payload = {
                     "chat_id": chat,
                     "text": part,
-                    "parse_mode": "NONE",
                     "disable_web_page_preview": True,
                 }
+                if parse_mode:
+                    payload["parse_mode"] = parse_mode
                 try:
                     data = self._call("sendMessage", payload)
                 except TelegramError as error:
