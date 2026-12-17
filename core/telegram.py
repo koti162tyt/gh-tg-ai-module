@@ -223,12 +223,30 @@ class TelegramClient:
                 try:
                     data = self._call("sendMessage", payload)
                 except TelegramError as error:
-                    last_error = error
-                    print(
-                        f"[telegram] {chat} не получил часть {index}/{len(parts)}: {error}",
-                        flush=True,
-                    )
-                    break
+                    # «Форматирование не принимается»: Telegram вернул 400
+                    # (can't parse entities или недопустимый parse_mode).
+                    # Текст важнее оформления — повторяем ту же часть обычным
+                    # текстом, без разметки. Иначе сообщение не уйдёт вовсе.
+                    if parse_mode and "HTTP 400" in str(error):
+                        plain = dict(payload)
+                        plain.pop("parse_mode", None)
+                        try:
+                            data = self._call("sendMessage", plain)
+                        except TelegramError as retry_error:
+                            last_error = retry_error
+                            print(
+                                f"[telegram] {chat} не получил часть {index}/{len(parts)} "
+                                f"даже без разметки: {retry_error}",
+                                flush=True,
+                            )
+                            break
+                    else:
+                        last_error = error
+                        print(
+                            f"[telegram] {chat} не получил часть {index}/{len(parts)}: {error}",
+                            flush=True,
+                        )
+                        break
                 if not data.get("ok"):
                     last_error = TelegramError(
                         f"sendMessage вернул ok=false: "

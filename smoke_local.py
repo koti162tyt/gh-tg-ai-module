@@ -2894,7 +2894,7 @@ def test_parse_mode() -> None:
     только HTML, MarkdownV2 и Markdown. Правильно: для обычного текста
     поле не передавать вовсе.
     """
-    from core.telegram import TelegramClient
+    from core.telegram import TelegramClient, TelegramError
 
     print("\n[32] разметка ответов: HTML только для уведомлений")
 
@@ -2924,6 +2924,26 @@ def test_parse_mode() -> None:
     source = (MODULE_ROOT / "core" / "telegram.py").read_text(encoding="utf-8")
     check("в коде нет parse_mode=NONE",
           '"NONE"' not in source, "найден недопустимый Telegram parse_mode")
+
+    # Запасной путь: Telegram ответил 400 на разметку — тот же текст уходит
+    # обычным. Без него одно сообщение с «<» ломало отправку целиком.
+    class RejectHtml(TelegramClient):
+        def __init__(self):
+            super().__init__("token", (100200300,), "http://127.0.0.1:1")
+            self.calls = []
+
+        def _call(self, method, payload=None, *, timeout=None):
+            self.calls.append(dict(payload or {}))
+            if "parse_mode" in (payload or {}):
+                raise TelegramError("HTTP 400: Bad Request: can't parse entities")
+            return {"ok": True, "result": {"message_id": 1}}
+
+    fallback = RejectHtml()
+    delivered = fallback.send_html("текст с < тегом")
+    check("при 400 на разметке сообщение уходит без неё",
+          delivered == 1 and len(fallback.calls) == 2
+          and "parse_mode" not in fallback.calls[1],
+          f"доставлено {delivered}, вызовов {len(fallback.calls)}")
 
 
 # ============================================================
