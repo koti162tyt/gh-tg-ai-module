@@ -158,6 +158,23 @@ def run(args: list[str]) -> int:
             log("проверка окружения пройдена, выход по флагу --check")
             return EXIT_OK
 
+        # Веб-интерфейс: чат с ИИ и запросы к репозиториям без Telegram.
+        # Работает в фоновом потоке и не мешает основному циклу. Порт выдаёт
+        # панель (PANEL_MODULE_PORT); автономно PORT или 8089.
+        web_server = None
+        if not once:
+            try:
+                from core import webui
+
+                web_server, _thread = webui.start(worker)
+                log(f"веб-интерфейс слушает {web_server.server_address[0]}:{web_server.server_address[1]}")
+            except OSError as error:
+                # Порт мог быть занят, но модуль без веба всё равно полезен:
+                # уведомления в Telegram и команды из чата работают.
+                log(f"веб-интерфейс не запущен: {error}", "warn")
+            except Exception as error:  # noqa: BLE001
+                log(f"веб-интерфейс не запущен: {type(error).__name__}: {error}", "warn")
+
         shutdown = Shutdown()
         shutdown.install()
 
@@ -171,6 +188,13 @@ def run(args: list[str]) -> int:
                 break
 
             shutdown.sleep(settings.poll_seconds)
+
+        if web_server is not None:
+            try:
+                web_server.shutdown()
+                web_server.server_close()
+            except Exception:
+                pass
 
         log(f"остановлен штатно ({shutdown.reason or 'флаг --once'}) — {worker.summary_line()}")
         return EXIT_OK

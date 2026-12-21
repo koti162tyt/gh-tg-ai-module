@@ -3067,6 +3067,86 @@ def test_fix_flow(base_url: str, state_dir: Path) -> None:
 
 
 # ============================================================
+# Веб-интерфейс: страница, API, токен, команды (раздел [34])
+# ============================================================
+
+def test_webui() -> None:
+    """Веб-чат без Telegram: страница, API, токен и вызовы worker."""
+    import urllib.error
+    import urllib.request
+
+    from core import webui
+
+    print("\n[34] веб-интерфейс: страница и API")
+
+    class FakeWorker:
+        def __init__(self):
+            self.calls = []
+            self.actions = True
+
+        def web_state(self):
+            return {"actions_enabled": self.actions, "repos": ["owner/repo"],
+                    "draft_files": [], "pending": []}
+
+        def web_message(self, text):
+            self.calls.append(("message", text))
+            return {"reply": "ответ на: " + text, "plan": None}
+
+        def web_ask(self, text):
+            return "ответ на: " + text
+
+        def web_command(self, text):
+            self.calls.append(("command", text))
+            if text == "/stop":
+                self.actions = False
+                return {"reply": "действия остановлены", "plan": None}
+            return {"reply": "команда " + text, "plan": None}
+
+        def web_confirm(self, plan_id, ok):
+            self.calls.append(("confirm", plan_id, ok))
+            return {"reply": "ок"}
+
+    def request(url, method="GET", body=None, token=None):
+        headers = {"Content-Type": "application/json"}
+        if token:
+            headers["Authorization"] = "Bearer " + token
+        data = json.dumps(body).encode() if body is not None else None
+        r = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(r, timeout=10) as resp:
+                return resp.status, resp.read().decode()
+        except urllib.error.HTTPError as error:
+            return error.code, error.read().decode()
+
+    worker = FakeWorker()
+    server, _thread = webui.start(worker, host="127.0.0.1", port=0, token="secret-token")
+    host, port = server.server_address
+    base = f"http://{host}:{port}"
+    try:
+        status, body = request(base + "/")
+        check("веб: страница чата открывается", status == 200 and "GitHub × ИИ" in body)
+
+        status, body = request(base + "/api/state")
+        check("веб: API без токена -> 401", status == 401)
+
+        status, body = request(base + "/api/state", token="secret-token")
+        check("веб: API с токеном -> 200", status == 200 and json.loads(body).get("actions_enabled") is True)
+
+        status, body = request(base + "/api/chat", "POST", {"text": "привет"}, token="secret-token")
+        check("веб: чат отвечает", status == 200 and json.loads(body).get("reply") == "ответ на: привет")
+
+        status, body = request(base + "/api/command", "POST", {"command": "/stop"}, token="secret-token")
+        check("веб: команда /stop меняет состояние", json.loads(body).get("reply") == "действия остановлены")
+
+        status, body = request(base + "/api/confirm", "POST", {"plan_id": "42", "ok": True}, token="secret-token")
+        check("веб: подтверждение доходит до worker",
+              ("confirm", "42", True) in worker.calls)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+# ============================================================
 # Запуск
 # ============================================================
 
@@ -3125,6 +3205,7 @@ def main() -> int:
         test_repofs(base)
         test_parse_mode()
         test_fix_flow(base, temp_dir)
+        test_webui()
     finally:
         server.shutdown()
         server.server_close()

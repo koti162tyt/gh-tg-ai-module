@@ -128,6 +128,16 @@ class Worker:
         # до того, как что-то уедет в GitHub.
         self.drafts: dict[int, Draft] = {}
 
+        # Куда отправлять короткие ответы: Telegram или веб-интерфейс.
+        # У веба нет chat_id, поэтому ответ копится в web_outbox, а веб
+        # забирает его из результата /api/chat. По умолчанию — Telegram.
+        self.web_outbox: list[dict] = []
+        self.web_reply_target: int | None = None
+
+        # Идентификатор «веб-пользователя» для истории/черновика. Отдельный
+        # от Telegram: у веба нет настоящего user id.
+        self.WEB_USER = 0
+
     # ---------- служебное ----------
 
     def log(self, message: str) -> None:
@@ -414,6 +424,12 @@ class Worker:
             f"{summary}\n\n"
             "Слить в main? Ответь кнопкой (действует 30 минут)."
         )
+        if sender == self.WEB_USER:
+            # Веб: кнопок Telegram нет, план возвращается в ответе API.
+            self.web_outbox.append(
+                {"text": text, "plan": {"plan_id": plan_id, "title": title}}
+            )
+            return
         try:
             self.telegram.send_with_markup(
                 text,
@@ -465,11 +481,85 @@ class Worker:
         модели или команды встречаются «<», «&» и прочее — с разметкой
         Telegram ответил бы 400 «can't parse entities».
         """
+        if chat_id == self.WEB_USER:
+            # Веб-пользователь: ответ отдаём через web_outbox, а не в Telegram.
+            self.web_outbox.append({"text": str(text)})
+            return
         try:
             self.telegram.send_html(text, to=chat_id, parse_mode=None)
         except Exception as error:
             self.failed += 1
             self.log(f"не смог отправить ответ {chat_id}: {error}")
+
+    # ---------- веб-интерфейс (core/webui.py) ----------
+
+    def web_state(self) -> dict:
+        """Состояние для страницы: действия, репозитории, черновик."""
+        draft = self.drafts.get(self.WEB_USER)
+        return {
+            "actions_enabled": self.state.actions_enabled(),
+            "repos": list(self.repos),
+            "sender": self.settings.telegram_allowed_users[0]
+            if self.settings.telegram_allowed_users else None,
+            "draft_files": sorted(draft.files) if draft and not draft.empty else [],
+            "pending": sorted(self.state.pending.keys()),
+            "received": self.received,
+            "sent": self.sent,
+            "failed": self.failed,
+        }
+
+    def web_drain(self) -> str:
+        """Забирает накопленные ответы web_outbox и склеивает в один текст."""
+        parts = [item.get("text", "") for item in self.web_outbox]
+        self.web_outbox.clear()
+        return "\n".join(p for p in parts if p).strip()
+
+    def web_last_plan(self) -> dict | None:
+        """План из последнего вывода веба — если публикация его создала."""
+        for item in reversed(self.web_outbox):
+            plan = item.get("plan")
+            if plan:
+                return plan
+        # План мог появиться в state, но не попасть в outbox (ошибка отправки).
+        if self.state.pending:
+            plan_id = sorted(self.state.pending.keys())[-1]
+            entry = self.state.pending.get(plan_id) or {}
+            return {"plan_id": plan_id, "title": entry.get("title", "")}
+        return None
+
+    def web_message(self, text: str) -> dict:
+        """Сообщение из веб-чата: команда или свободный текст.
+
+        Обрабатывается тем же путём, что и Telegram (handle_command), но
+        ответ уходит в web_outbox. Возвращает reply и, если опубликован
+        план подтверждения, его данные для кнопок.
+        """
+        try:
+            self.handle_command(self.WEB_USER, text)
+        except Exception as error:
+            self.failed += 1
+            self.log(f"веб-сообщение не обработано: {error}")
+            return {"reply": f"Ошибка: {error}", "error": str(error)}
+        plan = self.web_last_plan()
+        reply = self.web_drain()
+        return {"reply": reply, "plan": plan}
+
+    def web_ask(self, text: str) -> str:
+        """Вопрос модели по репозиториям без команд (то же, что свободный текст)."""
+        self.handle_command(self.WEB_USER, text)
+        return self.web_drain()
+
+    def web_command(self, text: str) -> dict:
+        """Слэш-команда из веба (/status, /stop, /start, /fix ...)."""
+        self.handle_command(self.WEB_USER, text)
+        plan = self.web_last_plan()
+        reply = self.web_drain()
+        return {"reply": reply, "plan": plan}
+
+    def web_confirm(self, plan_id: str, ok: bool) -> dict:
+        """Нажатие «Да/Нет» в вебе для плана подтверждения."""
+        self.handle_callback(self.WEB_USER, f"{'ok' if ok else 'no'}:{plan_id}")
+        return {"reply": self.web_drain()}
 
     # ---------- инструменты файловой системы для модели ----------
 
