@@ -12,7 +12,7 @@ description: "Следит за репозиторием GitHub и присыл�
 # через `git clone --depth 1`, тегов в таком клоне нет, и версия должна
 # читаться из файла, а не из git. Совпадение двух значений проверяет
 # smoke_local.py, иначе они разъедутся молча.
-version: "0.2.0"
+version: "0.3.0"
 
 # Точка входа: файл, который раннер запускает отдельным процессом.
 entry: bot.py
@@ -30,19 +30,23 @@ web: true
 env:
   # ---------- обязательные ----------
 
-  TELEGRAM_BOT_TOKEN:
-    required: true
-    secret: true
-    description: "токен бота от @BotFather; нужен для getMe и отправки сообщений"
-
-  TELEGRAM_ALLOWED_USERS:
-    required: true
-    description: "кому слать и кто может командовать: Telegram user id через запятую; человек должен первым написать боту /start"
-
   GITHUB_TOKEN:
     required: true
     secret: true
     description: "personal access token с правом читать репозиторий (classic: repo, fine-grained: Issues/Pull requests read)"
+
+  # ---------- Telegram (необязательно) ----------
+  # Без токена модуль работает только через веб-интерфейс: чат с ИИ и
+  # запросы к репозиториям. Telegram-канал при этом выключен.
+
+  TELEGRAM_BOT_TOKEN:
+    required: false
+    secret: true
+    description: "токен бота от @BotFather; пусто — Telegram выключен, работает веб-интерфейс"
+
+  TELEGRAM_ALLOWED_USERS:
+    required: false
+    description: "кому слать и кто может командовать: Telegram user id через запятую; человек должен первым написать боту /start"
 
   GITHUB_REPOS:
     required: false

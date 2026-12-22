@@ -697,10 +697,16 @@ def test_missing_env() -> None:
     try:
         Settings.from_env(MODULE_ROOT)
     except ConfigError as error:
-        check("ошибка называет переменную", "TELEGRAM_BOT_TOKEN" in str(error), str(error))
-        check("ошибка подсказывает, что делать", "BotFather" in str(error), str(error))
+        # Telegram больше не обязателен (работает веб-чат), поэтому первым
+        # называется GITHUB_TOKEN — без него модуль не может работать вовсе.
+        check("ошибка называет переменную", "GITHUB_TOKEN" in str(error), str(error))
+        check(
+            "ошибка подсказывает, что делать",
+            "personal access token" in str(error),
+            str(error),
+        )
     else:
-        check("отсутствие токена отклонено", False, "исключения не было")
+        check("отсутствие обязательной переменной отклонено", False, "исключения не было")
 
     os.environ["TELEGRAM_BOT_TOKEN"] = "123:abc"
     os.environ["TELEGRAM_ALLOWED_USERS"] = "100200300"
@@ -712,8 +718,19 @@ def test_missing_env() -> None:
     except ConfigError as error:
         check("без ключа провайдера запуск отклонён", "AI_API_KEY" in str(error), str(error))
 
+    # Без Telegram-токена модуль обязан собираться: это режим «только веб».
+    os.environ.pop("TELEGRAM_BOT_TOKEN", None)
     os.environ["AI_PROVIDER"] = "ollama"
     os.environ["AI_BASE_URL"] = "http://127.0.0.1:11434/v1"
+    try:
+        settings_no_tg = Settings.from_env(MODULE_ROOT)
+        check("без Telegram-токена модуль собирается (веб-режим)",
+              settings_no_tg.telegram_token == "", repr(settings_no_tg.telegram_token))
+    except ConfigError as error:
+        check("без Telegram-токена модуль собирается (веб-режим)", False, str(error))
+
+    # С токеном Telegram всё по-прежнему: локальной модели ключ не нужен.
+    os.environ["TELEGRAM_BOT_TOKEN"] = "123:abc"
     try:
         Settings.from_env(MODULE_ROOT)
         check("локальной модели ключ не нужен", True)

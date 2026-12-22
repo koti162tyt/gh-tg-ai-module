@@ -79,6 +79,11 @@ HTML_PAGE = """<!doctype html>
   .row button { padding: 6px 12px; font-size: 13px; background: #2a333e; }
   .token { display: none; padding: 8px 16px; background: #2a1f1f; }
   .token input { width: 260px; }
+  #events { border-top: 1px solid #262d36; background: #14181d; max-height: 30vh;
+            overflow-y: auto; padding: 8px 16px; display: none; }
+  #events h4 { margin: 0 0 6px; font-size: 13px; color: #9fb0c3; font-weight: 500; }
+  #events .ev { font-size: 13px; color: #c7d0dc; padding: 3px 0; border-bottom: 1px solid #1e242b;
+                white-space: pre-wrap; word-break: break-word; }
 </style>
 </head>
 <body>
@@ -102,6 +107,7 @@ HTML_PAGE = """<!doctype html>
   <button onclick="cmd('/cancel')">/cancel</button>
   <button onclick="refreshState()">Обновить статус</button>
 </div>
+<div id="events"><h4>События репозиториев</h4><div id="eventList"></div></div>
 <form id="form" onsubmit="send(event)">
   <input id="text" type="text" placeholder="Напиши вопрос или /fix <задача>…" autocomplete="off" autofocus>
   <button id="sendBtn" type="submit">Отправить</button>
@@ -153,6 +159,17 @@ async function refreshState() {
     document.getElementById('repos').textContent = 'репо: ' + (s.repos || []).join(', ');
     document.getElementById('draft').textContent = s.draft_files && s.draft_files.length
       ? 'черновик: ' + s.draft_files.join(', ') : 'черновик: пуст';
+    const evBox = document.getElementById('events');
+    const evList = document.getElementById('eventList');
+    const events = s.events || [];
+    evBox.style.display = events.length ? 'block' : 'none';
+    evList.innerHTML = '';
+    events.slice().reverse().forEach(function (ev) {
+      const d = document.createElement('div');
+      d.className = 'ev';
+      d.textContent = '[' + (ev.time || '') + '] ' + (ev.text || '');
+      evList.appendChild(d);
+    });
   } catch (e) { document.getElementById('status').textContent = 'ошибка'; }
 }
 

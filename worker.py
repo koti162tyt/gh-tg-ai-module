@@ -71,6 +71,9 @@ class Worker:
         # Список репозиториев изменяемый: create_repo добавляет созданный
         # репозиторий сюда, чтобы он начал опрашиваться без перезапуска.
         self.repos: list[str] = list(settings.github_repos)
+        # Telegram не обязателен: без токена модуль работает через веб-чат
+        # (core/webui.py), а Telegram-канал просто выключен.
+        self.telegram_enabled = bool(settings.telegram_token.strip())
         self.telegram = telegram or TelegramClient(
             settings.telegram_token,
             settings.telegram_allowed_users,
@@ -132,6 +135,9 @@ class Worker:
         # У веба нет chat_id, поэтому ответ копится в web_outbox, а веб
         # забирает его из результата /api/chat. По умолчанию — Telegram.
         self.web_outbox: list[dict] = []
+        # Уведомления о событиях GitHub, когда Telegram выключен: показываются
+        # в веб-чате вместо отправки в Telegram.
+        self.web_events: list[dict] = []
         self.web_reply_target: int | None = None
 
         # Идентификатор «веб-пользователя» для истории/черновика. Отдельный
@@ -494,7 +500,7 @@ class Worker:
     # ---------- веб-интерфейс (core/webui.py) ----------
 
     def web_state(self) -> dict:
-        """Состояние для страницы: действия, репозитории, черновик."""
+        """Состояние для страницы: действия, репозитории, черновик, события."""
         draft = self.drafts.get(self.WEB_USER)
         return {
             "actions_enabled": self.state.actions_enabled(),
@@ -506,6 +512,8 @@ class Worker:
             "received": self.received,
             "sent": self.sent,
             "failed": self.failed,
+            "telegram_enabled": self.telegram_enabled,
+            "events": self.web_events[-20:],
         }
 
     def web_drain(self) -> str:
@@ -667,16 +675,27 @@ class Worker:
             f"репозиториев {len(self.repos)}: {', '.join(self.repos)}"
         )
 
-        username = self.telegram.verify()
-        self.log(f"Telegram: бот @{username}, получателей {len(self.settings.telegram_allowed_users)}")
-
-        # Снимаем привязанный вебхук: пока он есть, getUpdates возвращает
-        # 409 Conflict и входящий канал не работает вовсе. Один раз на старте.
-        # drop_pending_updates не передаём: он стёр бы накопленные сообщения.
-        try:
-            self.telegram.delete_webhook()
-        except Exception as error:
-            self.log(f"не смог снять вебхук: {error}")
+        # Telegram не обязателен: без токена телеграм-канал выключен, модуль
+        # работает через веб-интерфейс. Недоступность Telegram при заданном
+        # токене тоже не должна валить запуск: веб-чат важнее.
+        if not self.telegram_enabled:
+            self.log("Telegram: токен не задан, канал выключен; работает веб-интерфейс")
+        else:
+            try:
+                username = self.telegram.verify()
+                self.log(
+                    f"Telegram: бот @{username}, "
+                    f"получателей {len(self.settings.telegram_allowed_users)}"
+                )
+                # Снимаем привязанный вебхук: пока он есть, getUpdates
+                # возвращает 409 Conflict. drop_pending_updates не передаём.
+                try:
+                    self.telegram.delete_webhook()
+                except Exception as error:
+                    self.log(f"не смог снять вебхук: {error}")
+            except Exception as error:
+                self.telegram_enabled = False
+                self.log(f"Telegram недоступен ({error}) — работаю без него, веб-чат доступен")
 
         # Дешёвая проверка модели: если она падает, модуль всё равно работает,
         # но об этом стоит сказать в логе сразу, а не на первом issue.
@@ -704,13 +723,14 @@ class Worker:
         # GitHub недоступен, человек должен получать ответ на команды.
         # Long polling занимает часть тика (до 25 с) — это нормально, оно
         # само и есть пауза между опросами.
-        try:
-            self.poll_updates()
-        except Exception as error:
-            # Ошибка Telegram не должна убивать процесс и не должна лишать
-            # владельца уведомлений по GitHub. Пишем и продолжаем.
-            self.failed += 1
-            self.log(f"Telegram недоступен при приёме сообщений: {error}")
+        if self.telegram_enabled:
+            try:
+                self.poll_updates()
+            except Exception as error:
+                # Ошибка Telegram не должна убивать процесс и не должна лишать
+                # владельца уведомлений по GitHub. Пишем и продолжаем.
+                self.failed += 1
+                self.log(f"Telegram недоступен при приёме сообщений: {error}")
 
         # Новые репозитории подхватываются сами: владелец создал репозиторий
         # через GitHub — модуль увидит его без перезапуска панели.
@@ -841,6 +861,18 @@ class Worker:
             message = build_error_notice(event, str(error))
         else:
             message = build_message(event, summary, advice)
+
+        if not self.telegram_enabled:
+            # Telegram выключен: событие показываем в веб-чате, чтобы
+            # уведомления не пропадали. История — последние 50.
+            self.web_events.append(
+                {"time": time.strftime("%H:%M:%S"), "text": message}
+            )
+            self.web_events[:] = self.web_events[-50:]
+            self.state.mark(event.fingerprint, event.key)
+            self.sent += 1
+            self.log(f"в веб: {event.heading} — {event.short_title[:60]}")
+            return
 
         try:
             parts = self.telegram.send_html(message)
