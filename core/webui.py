@@ -103,6 +103,9 @@ HTML_PAGE = """<!doctype html>
   <button onclick="cmd('/status')">/status</button>
   <button onclick="cmd('/stop')">/stop</button>
   <button onclick="cmd('/start')">/start</button>
+  <button onclick="cmd('/repos')">/repos</button>
+  <button onclick="cmd('/issues')">/issues</button>
+  <button onclick="cmd('/prs')">/prs</button>
   <button onclick="cmd('/draft')">/draft</button>
   <button onclick="cmd('/cancel')">/cancel</button>
   <button onclick="refreshState()">Обновить статус</button>
@@ -227,6 +230,30 @@ function cmd(name) {
 }
 
 refreshState();
+
+// Восстановить историю разговора с диска.
+(async function loadHistory() {
+  try {
+    const h = await api('api/history');
+    (h.turns || []).forEach(function (t) {
+      add(t.content || '', t.role === 'user' ? 'user' : 'bot');
+    });
+  } catch (e) {}
+})();
+
+// Живые уведомления: опрашиваем /api/events с последним seq раз в 5 секунд.
+let lastSeq = 0;
+async function pollEvents() {
+  try {
+    const r = await api('api/events?since=' + lastSeq);
+    (r.events || []).forEach(function (ev) {
+      add('[' + (ev.time || '') + '] ' + (ev.text || ''), 'bot');
+    });
+    if (r.seq) lastSeq = r.seq;
+  } catch (e) {}
+  setTimeout(pollEvents, 5000);
+}
+pollEvents();
 </script>
 </body>
 </html>
@@ -234,14 +261,15 @@ refreshState();
 
 
 class WebServer(ThreadingHTTPServer):
-    """HTTPServer с ссылкой на Worker и токеном."""
+    """HTTPServer с ссылкой на Worker, токеном и гостевым токеном."""
 
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, address, worker, token: str = ""):
+    def __init__(self, address, worker, token: str = "", guest_token: str = ""):
         self.worker = worker
         self.token = token
+        self.guest_token = guest_token
         super().__init__(address, Handler)
 
 
@@ -277,15 +305,33 @@ class Handler(BaseHTTPRequestHandler):
         return data if isinstance(data, dict) else {}
 
     def _authorized(self) -> bool:
+        """Проверяет токен. Возвращает True, если доступ разрешён.
+
+        Роль запоминается: полный токен — «хозяин», гостевой — «гость»
+        (только чтение). Без токена доступ открыт только с loopback.
+        """
         token = getattr(self.server, "token", "")
-        if not token:
-            return True
+        guest_token = getattr(self.server, "guest_token", "")
         header = self.headers.get("Authorization", "")
-        if header == f"Bearer {token}":
+        supplied = header[7:].strip() if header.startswith("Bearer ") else ""
+        if not supplied and "token=" in self.path:
+            supplied = self.path.split("token=", 1)[1].split("&", 1)[0]
+        if not token and not guest_token:
             return True
-        if self.path.split("?", 1)[-1] and f"token={token}" in self.path:
+        if token and supplied == token:
+            return True
+        if guest_token and supplied == guest_token:
             return True
         return False
+
+    def _is_guest(self) -> bool:
+        token = getattr(self.server, "token", "")
+        guest_token = getattr(self.server, "guest_token", "")
+        header = self.headers.get("Authorization", "")
+        supplied = header[7:].strip() if header.startswith("Bearer ") else ""
+        if not supplied and "token=" in self.path:
+            supplied = self.path.split("token=", 1)[1].split("&", 1)[0]
+        return bool(guest_token) and supplied == guest_token and supplied != token
 
     def _guard(self) -> bool:
         if self._authorized():
@@ -294,6 +340,12 @@ class Handler(BaseHTTPRequestHandler):
         return False
 
     # ---------- маршруты ----------
+
+    def _role(self, worker, guest: bool) -> None:
+        """Выставляет роль запроса, если Worker это умеет (заглушки в тестах — нет)."""
+        setter = getattr(worker, "set_guest", None)
+        if callable(setter):
+            setter(guest)
 
     def do_GET(self) -> None:
         path = self.path.split("?", 1)[0]
@@ -305,9 +357,26 @@ class Handler(BaseHTTPRequestHandler):
         if not self._guard():
             return
         worker = self.server.worker
-
-        if path == "/api/state":
-            return self._json(worker.web_state())
+        # Роль запроса: гость только читает и спрашивает. Флаг thread-local
+        # выставляем на время запроса, чтобы он не протёк в другой поток.
+        self._role(worker, self._is_guest())
+        try:
+            if path == "/api/state":
+                return self._json(worker.web_state())
+            if path == "/api/history":
+                history = getattr(worker, "web_history", None)
+                return self._json({"turns": history() if callable(history) else []})
+            if path == "/api/events":
+                since = 0
+                if "since=" in self.path:
+                    try:
+                        since = int(self.path.split("since=", 1)[1].split("&", 1)[0])
+                    except ValueError:
+                        since = 0
+                events = getattr(worker, "web_events_since", None)
+                return self._json(events(since) if callable(events) else {"events": [], "seq": 0})
+        finally:
+            self._role(worker, False)
         return self._json({"error": "not found"}, 404)
 
     def do_POST(self) -> None:
@@ -316,6 +385,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         worker = self.server.worker
         body = self._read_json()
+        # Роль запроса: гость не может писать. Флаг thread-local на время
+        # запроса; сбрасываем в finally.
+        self._role(worker, self._is_guest())
 
         try:
             if path == "/api/chat":
@@ -348,17 +420,22 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(result)
         except Exception as error:  # noqa: BLE001 — веб не должен падать от ошибки worker
             return self._json({"error": str(error)[:500]}, 500)
+        finally:
+            self._role(worker, False)
 
         return self._json({"error": "not found"}, 404)
 
 
-def start(worker, host: str | None = None, port: int | None = None, token: str | None = None):
+def start(worker, host: str | None = None, port: int | None = None, token: str | None = None,
+          guest_token: str | None = None):
     """Поднимает веб-сервер в фоновом потоке. Возвращает (server, thread)."""
     host = host or (os.getenv("PANEL_MODULE_HOST") or "127.0.0.1")
     port = resolve_port() if port is None else int(port)
     if token is None:
         token = (os.getenv("WEB_TOKEN") or os.getenv("PANEL_TOKEN") or "").strip()
-    server = WebServer((host, port), worker, token)
+    if guest_token is None:
+        guest_token = (os.getenv("WEB_GUEST_TOKEN") or "").strip()
+    server = WebServer((host, port), worker, token, guest_token)
     thread = threading.Thread(target=server.serve_forever, name="webui", daemon=True)
     thread.start()
     return server, thread

@@ -291,6 +291,10 @@ class Settings:
     poll_seconds: float
     log_level: str
 
+    # Веб-интерфейс: токен хозяина и гостевой (только чтение).
+    web_token: str = ""
+    web_guest_token: str = ""
+
     @classmethod
     def from_env(cls, root: Path) -> "Settings":
         """Собирает настройки и падает с понятной ошибкой на первом же пропуске."""
@@ -360,6 +364,8 @@ class Settings:
             ai_fail_open=_flag("AI_FAIL_OPEN", True),
             poll_seconds=_float("POLL_SECONDS", 60.0, minimum=10.0, maximum=3600.0),
             log_level=log_level,
+            web_token=(_text("WEB_TOKEN") or _text("PANEL_TOKEN") or "").strip(),
+            web_guest_token=(_text("WEB_GUEST_TOKEN") or "").strip(),
         )
 
     # ---------- служебное ----------
@@ -396,4 +402,6 @@ class Settings:
             ("GITHUB_TOKEN", mask_secret(self.github_token)),
             ("TELEGRAM_BOT_TOKEN", mask_secret(self.telegram_token)),
             ("AI_API_KEY", mask_secret(self.ai_key)),
+            ("WEB_TOKEN", mask_secret(self.web_token)),
+            ("WEB_GUEST_TOKEN", mask_secret(self.web_guest_token)),
         ]

@@ -41,6 +41,12 @@ MAX_ENTRIES = 2000
 # всё равно попадёт в ленту, но не по строке на каждую правку.
 DEFAULT_COOLDOWN_SECONDS = 15 * 60
 
+# История разговоров: сколько последних реплик держим на диске и сколько
+# символов в одной реплике. Больше — файл растёт, а смысла нет: модель всё
+# равно получает только последние 8. 20 и 2000 — как в architecture.md.
+MAX_TURNS = 20
+MAX_TURN_CHARS = 2000
+
 
 def _backup_name(path: Path) -> Path:
     """Подбирает свободное имя для копии испорченного файла.
@@ -90,6 +96,7 @@ class State:
         inbox: dict | None = None,
         actions: dict | None = None,
         pending: dict | None = None,
+        sessions: dict | None = None,
     ) -> None:
         self.path = path
         self.sent: dict[str, int] = sent or {}
@@ -112,6 +119,10 @@ class State:
         # чтобы пережить перезапуск панели; срок 30 минут проверяется по
         # абсолютному expires_at, а не таймером.
         self.pending: dict = pending if pending is not None else {}
+        # История разговоров (на диске): ключ — id собеседника ("0" для веба,
+        # "<telegram id>" для Telegram). Хранит последние MAX_TURNS реплик
+        # role/content, чтобы разговор переживал перезапуск панели.
+        self.sessions: dict = sessions if sessions is not None else {}
         self.dirty = False
 
     # ---------- загрузка и сохранение ----------
@@ -206,7 +217,24 @@ class State:
                     continue
                 pending[str(plan_id)] = entry
 
-        state = cls(path, cleaned, recent, inbox, actions, pending)
+        sessions_raw = data.get("sessions")
+        sessions: dict = {}
+        if isinstance(sessions_raw, dict):
+            for who, turns in sessions_raw.items():
+                if not isinstance(turns, list):
+                    continue
+                clean_turns = []
+                for turn in turns:
+                    if not isinstance(turn, dict):
+                        continue
+                    role = str(turn.get("role") or "")
+                    content = str(turn.get("content") or "")
+                    if role in ("user", "assistant") and content:
+                        clean_turns.append({"role": role, "content": content[:MAX_TURN_CHARS]})
+                if clean_turns:
+                    sessions[str(who)] = clean_turns[-MAX_TURNS:]
+
+        state = cls(path, cleaned, recent, inbox, actions, pending, sessions)
         # Чистим сразу при загрузке, а не только в save(): save() выходит
         # раньше самой чистки, если dirty=False, и файл с просроченными
         # записями оставался бы расти. При загрузке модуль всё равно
@@ -231,6 +259,7 @@ class State:
             "inbox": self.inbox,
             "actions": self.actions,
             "pending": self.pending,
+            "sessions": self.sessions,
         }
 
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -389,6 +418,31 @@ class State:
             for key, _ in oldest:
                 self.pending.pop(key, None)
                 self.dirty = True
+
+    # ---------- история разговоров (на диске) ----------
+
+    def get_session(self, who) -> list[dict]:
+        """Последние реплики собеседника (role/content). Пусто — новый диалог."""
+        return list(self.sessions.get(str(who), []))
+
+    def add_turn(self, who, role: str, content: str) -> None:
+        """Дописывает реплику в историю и сохраняет на диск.
+
+        Обрезаем до MAX_TURNS и MAX_TURN_CHARS при записи: вставленный лог на
+        10 тысяч символов в контексте бесполезен, а в файле занимает место.
+        """
+        if role not in ("user", "assistant"):
+            return
+        turns = list(self.sessions.get(str(who), []))
+        turns.append({"role": role, "content": str(content)[:MAX_TURN_CHARS]})
+        self.sessions[str(who)] = turns[-MAX_TURNS:]
+        self.dirty = True
+        self.save()
+
+    def clear_session(self, who) -> None:
+        if self.sessions.pop(str(who), None) is not None:
+            self.dirty = True
+            self.save()
 
     @property
     def size(self) -> int:

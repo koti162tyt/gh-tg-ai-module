@@ -758,6 +758,34 @@ class GitHubClient:
 
     # ---------- выборка ----------
 
+    def list_issues(self, repo: str, state: str = "open", limit: int = 15) -> list[dict]:
+        """Список issues репозитория (новые сверху), без PR.
+
+        Нужен команде /issues: короткий обзор, а не полные события. Форма
+        ответа — список объектов, как у GitHub /issues; PR из него
+        отфильтровываются: GitHub кладёт их в тот же эндпоинт.
+        """
+        rows = self._get(
+            f"/repos/{repo}/issues",
+            {"state": state, "sort": "updated", "direction": "desc", "per_page": limit},
+        )
+        if not isinstance(rows, list):
+            return []
+        return [
+            row for row in rows
+            if isinstance(row, dict) and not row.get("pull_request")
+        ][:limit]
+
+    def list_pulls(self, repo: str, state: str = "open", limit: int = 15) -> list[dict]:
+        """Список pull request'ов репозитория (новые сверху)."""
+        rows = self._get(
+            f"/repos/{repo}/pulls",
+            {"state": state, "sort": "updated", "direction": "desc", "per_page": limit},
+        )
+        if not isinstance(rows, list):
+            return []
+        return [row for row in rows if isinstance(row, dict)][:limit]
+
     def fetch_events(self, repo: str, events: tuple[str, ...], limit: int = 30) -> list[Issue]:
         """Собирает события всех включённых типов за один опрос.
 

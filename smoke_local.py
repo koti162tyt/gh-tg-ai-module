@@ -3100,13 +3100,19 @@ def test_webui() -> None:
         def __init__(self):
             self.calls = []
             self.actions = True
+            self.guest_now = False
+
+        def set_guest(self, guest):
+            self.guest_now = bool(guest)
 
         def web_state(self):
             return {"actions_enabled": self.actions, "repos": ["owner/repo"],
-                    "draft_files": [], "pending": []}
+                    "draft_files": [], "pending": [], "guest": self.guest_now}
 
         def web_message(self, text):
             self.calls.append(("message", text))
+            if self.guest_now and text.startswith("/stop"):
+                return {"reply": "гостю нельзя", "plan": None}
             return {"reply": "ответ на: " + text, "plan": None}
 
         def web_ask(self, text):
@@ -3123,6 +3129,13 @@ def test_webui() -> None:
             self.calls.append(("confirm", plan_id, ok))
             return {"reply": "ок"}
 
+        def web_history(self):
+            return [{"role": "user", "content": "вопрос из истории"}]
+
+        def web_events_since(self, since):
+            return {"events": [{"seq": 5, "time": "12:00", "text": "новое событие"}],
+                    "seq": 5}
+
     def request(url, method="GET", body=None, token=None):
         headers = {"Content-Type": "application/json"}
         if token:
@@ -3136,7 +3149,8 @@ def test_webui() -> None:
             return error.code, error.read().decode()
 
     worker = FakeWorker()
-    server, _thread = webui.start(worker, host="127.0.0.1", port=0, token="secret-token")
+    server, _thread = webui.start(worker, host="127.0.0.1", port=0,
+                                  token="secret-token", guest_token="guest-token")
     host, port = server.server_address
     base = f"http://{host}:{port}"
     try:
@@ -3158,9 +3172,154 @@ def test_webui() -> None:
         status, body = request(base + "/api/confirm", "POST", {"plan_id": "42", "ok": True}, token="secret-token")
         check("веб: подтверждение доходит до worker",
               ("confirm", "42", True) in worker.calls)
+
+        # История с диска и лента событий.
+        status, body = request(base + "/api/history", token="secret-token")
+        check("веб: история чата отдаётся",
+              json.loads(body).get("turns", [{}])[0].get("content") == "вопрос из истории", body[:120])
+
+        status, body = request(base + "/api/events?since=0", token="secret-token")
+        check("веб: лента событий отдаётся",
+              json.loads(body).get("seq") == 5 and json.loads(body).get("events"), body[:120])
+
+        # Гость: тот же API, но роль «только чтение» доходит до worker.
+        status, body = request(base + "/api/chat", "POST", {"text": "/stop"}, token="guest-token")
+        check("веб: гость доходит до worker как гость",
+              json.loads(body).get("reply") == "гостю нельзя", body[:120])
     finally:
         server.shutdown()
         server.server_close()
+
+
+# ============================================================
+# Новые возможности: история, команды чтения, /new, /newmod,
+# выбор репозитория, гость (раздел [35])
+# ============================================================
+
+def test_extras() -> None:
+    """История на диске, /repos /issues /prs, /newmod, выбор репо, гость."""
+    import tempfile
+
+    from core.config import Settings
+    from core.state import State
+    from worker import MODULE_TEMPLATE, Worker
+
+    print("\n[35] новые команды: история, /repos, /issues, /newmod, гость")
+
+    # 1. История на диске переживает перезапуск.
+    temp = Path(tempfile.mkdtemp(prefix="extras-"))
+    state = State(temp / "state.json")
+    state.add_turn(0, "user", "привет")
+    state.add_turn(0, "assistant", "здравствуй")
+    loaded = State.load(temp / "state.json")
+    turns = loaded.get_session(0)
+    check("история чата переживает перезапуск",
+          len(turns) == 2 and turns[0]["role"] == "user", str(turns))
+    loaded.clear_session(0)
+    check("очистка истории работает", loaded.get_session(0) == [])
+
+    # 2. Длинная реплика обрезается.
+    state2 = State(temp / "s2.json")
+    state2.add_turn(0, "user", "x" * 5000)
+    check("длинная реплика обрезается", len(state2.get_session(0)[0]["content"]) <= 2000)
+
+    # 3. Каркас модуля для /newmod содержит обязательные файлы.
+    check("каркас /newmod: module.yaml и bot.py есть",
+          "module.yaml" in MODULE_TEMPLATE and "bot.py" in MODULE_TEMPLATE,
+          str(list(MODULE_TEMPLATE)))
+
+    # 4. Команды на заглушке worker (без сети).
+    class FakeGitHub:
+        def __init__(self):
+            self.created = []
+            self.calls = []
+
+        def list_issues(self, repo, state="open", limit=15):
+            self.calls.append(("issues", repo))
+            return [{"number": 7, "title": "Кнопка не работает", "user": {"login": "alice"}}]
+
+        def list_pulls(self, repo, state="open", limit=15):
+            self.calls.append(("prs", repo))
+            return [{"number": 3, "title": "Починил кнопку", "user": {"login": "bob"},
+                     "head": {"ref": "fix/button"}}]
+
+        def create_branch(self, repo, branch, from_branch="main"):
+            self.calls.append(("branch", repo, branch))
+            return "sha"
+
+        def commit_files(self, repo, branch, files, message):
+            self.calls.append(("commit", repo, branch, sorted(files)))
+            return "c0ffee"
+
+        def open_pull(self, repo, title, head, base, body=""):
+            self.calls.append(("pull", repo, head))
+            return 42
+
+        def create_repo(self, name, private=True, description=""):
+            self.created.append(name)
+            return f"owner/{name}"
+
+    class FakeTelegram:
+        def __init__(self):
+            self.sent = []
+
+        def send_html(self, text, to=None, **kw):
+            self.sent.append((to, text))
+            return 1
+
+    class FakeAI:
+        def reply(self, text, **kw):
+            return "ок"
+
+    saved = {k: os.environ.get(k) for k in (
+        "GITHUB_TOKEN", "GITHUB_REPOS", "AI_API_KEY", "TELEGRAM_BOT_TOKEN",
+        "TELEGRAM_ALLOWED_USERS", "GITHUB_DISCOVER")}
+    os.environ.update({
+        "GITHUB_TOKEN": "ghp_test", "GITHUB_REPOS": "owner/repo",
+        "AI_API_KEY": "sk-test", "GITHUB_DISCOVER": "false",
+        "TELEGRAM_BOT_TOKEN": "123:test", "TELEGRAM_ALLOWED_USERS": "100200300",
+    })
+    try:
+        settings = Settings.from_env(Path(tempfile.mkdtemp(prefix="extras2-")))
+        settings.ensure_dirs()
+        gh = FakeGitHub()
+        tg = FakeTelegram()
+        w = Worker(settings, github=gh, telegram=tg, ai=FakeAI(),
+                   state=State(settings.state_path))
+        w.repos = ["owner/repo"]
+
+        w.handle_command(100200300, "/repos")
+        check("команда /repos показывает репозиторий", "owner/repo" in tg.sent[-1][1])
+
+        w.handle_command(100200300, "/issues")
+        check("команда /issues спрашивает GitHub и показывает #7",
+              "#7" in tg.sent[-1][1] and ("issues", "owner/repo") in gh.calls,
+              tg.sent[-1][1][:120])
+
+        w.handle_command(100200300, "/prs")
+        check("команда /prs показывает PR #3", "#3" in tg.sent[-1][1], tg.sent[-1][1][:120])
+
+        w.handle_command(100200300, "/repo owner/repo")
+        check("выбор репозитория сохранён", w.selected_repo.get(100200300) == "owner/repo")
+
+        w.handle_command(100200300, "/newmod testmod")
+        check("команда /newmod создаёт репозиторий и каркас",
+              "testmod" in gh.created and any(c[0] == "commit" for c in gh.calls),
+              str(gh.calls[-4:]))
+
+        # Гость: /stop недоступен, /status доступен.
+        w.set_guest(True)
+        w.handle_command(100200300, "/stop")
+        check("гость не может /stop", "недоступна" in tg.sent[-1][1], tg.sent[-1][1][:120])
+        w.handle_command(100200300, "/status")
+        check("гость может /status", "Действия" in tg.sent[-1][1], tg.sent[-1][1][:60])
+        w.set_guest(False)
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
 
 
 # ============================================================
@@ -3223,6 +3382,7 @@ def main() -> int:
         test_parse_mode()
         test_fix_flow(base, temp_dir)
         test_webui()
+        test_extras()
     finally:
         server.shutdown()
         server.server_close()

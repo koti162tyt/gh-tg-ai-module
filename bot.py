@@ -166,7 +166,11 @@ def run(args: list[str]) -> int:
             try:
                 from core import webui
 
-                web_server, _thread = webui.start(worker)
+                web_server, _thread = webui.start(
+                    worker,
+                    token=settings.web_token,
+                    guest_token=settings.web_guest_token,
+                )
                 log(f"веб-интерфейс слушает {web_server.server_address[0]}:{web_server.server_address[1]}")
             except OSError as error:
                 # Порт мог быть занят, но модуль без веба всё равно полезен:

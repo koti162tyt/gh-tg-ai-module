@@ -17,7 +17,9 @@ Worker ничего не знает про сигналы, stdin и код вы�
 from __future__ import annotations
 
 import os
+import re
 import sys
+import threading
 import time
 
 # Пакет core лежит рядом с этим файлом: путь считаем от файла, а не от cwd,
@@ -50,6 +52,44 @@ MAX_PER_TICK = 5
 # Как часто повторять автообнаружение репозиториев. Список меняется редко,
 # а /user/repos на каждый тик зря тратил бы лимит GitHub (5000 запросов в час).
 DISCOVERY_INTERVAL_SECONDS = 15 * 60
+
+# Репозиторий в команде: /fix @owner/repo задача или /fix owner/repo задача.
+_REPO_TOKEN = re.compile(r"^@?([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)(?:\s+(.*))?$", re.S)
+
+# Каркас модуля для /newmod (Р-11): минимум, чтобы репозиторий сразу был
+# рабочим модулем панели.
+MODULE_TEMPLATE = {
+    "module.yaml": (
+        "name: \"{name}\"\n"
+        "description: \"{description}\"\n"
+        "entry: bot.py\n\n"
+        "env:\n"
+        "  EXAMPLE_TOKEN:\n"
+        "    required: true\n"
+        "    secret: true\n"
+        "    description: \"токен доступа\"\n"
+    ),
+    "requirements.txt": "# Зависимости модуля.\n",
+    ".gitignore": "data/\n*.log\n.env\n__pycache__/\n.venv/\n",
+    "bot.py": (
+        "\"\"\"Точка входа модуля.\"\"\"\n\n"
+        "from __future__ import annotations\n\n"
+        "import os\n"
+        "import sys\n"
+        "import time\n\n"
+        "def main() -> int:\n"
+        "    token = (os.getenv(\"EXAMPLE_TOKEN\") or \"\").strip()\n"
+        "    if not token:\n"
+        "        print(\"[module] не задан EXAMPLE_TOKEN\", flush=True)\n"
+        "        return 1\n"
+        "    print(\"[module] старт\", flush=True)\n"
+        "    while True:\n"
+        "        time.sleep(60)\n\n"
+        "if __name__ == \"__main__\":\n"
+        "    sys.exit(main())\n"
+    ),
+    "README.md": "# {name}\n\n{description}\n",
+}
 
 
 class Worker:
@@ -112,10 +152,16 @@ class Worker:
         # Сколько сообщений принято из чата за всё время. Для /status.
         self.received = 0
 
-        # Короткая история разговора по каждому человеку (role/content).
-        # В памяти: при перезапуске теряется, и это приемлемо — это разговор,
-        # а не действие. У настоящего контекста на диске будет отдельный ключ.
+        # История разговора по каждому человеку (role/content). Загружается с
+        # диска из state.sessions, чтобы пережить перезапуск панели; в промпт
+        # модели уходят последние 8 реплик.
         self.history: dict[int, list[dict[str, str]]] = {}
+        for who, turns in (self.state.sessions or {}).items():
+            try:
+                key = int(who)
+            except (TypeError, ValueError):
+                continue
+            self.history[key] = [dict(t) for t in turns][-8:]
 
         # Виртуальная файловая система поверх GitHub: ИИ читает репозитории
         # командами ls / cd / cat / pwd. Список репозиториев — callable,
@@ -138,11 +184,24 @@ class Worker:
         # Уведомления о событиях GitHub, когда Telegram выключен: показываются
         # в веб-чате вместо отправки в Telegram.
         self.web_events: list[dict] = []
+        # Монотонный счётчик событий: по нему веб отличает новые от старых
+        # для живого обновления (long polling /api/events).
+        self.event_seq = 0
         self.web_reply_target: int | None = None
 
         # Идентификатор «веб-пользователя» для истории/черновика. Отдельный
         # от Telegram: у веба нет настоящего user id.
         self.WEB_USER = 0
+
+        # Выбранный репозиторий для /fix: owner/repo на каждого собеседника.
+        # Если не выбран — /fix берёт первый из доступных (и говорит об этом).
+        self.selected_repo: dict[int, str] = {}
+
+        # Гость в вебе (только чтение): задаётся WEB_GUEST_TOKEN. Такой
+        # пользователь может смотреть и спрашивать, но не /fix, /stop, /new.
+        # Флаг thread-local: веб-сервер многопоточный, и роль одного запроса
+        # не должна протекать в другой.
+        self._local = threading.local()
 
     # ---------- служебное ----------
 
@@ -259,6 +318,16 @@ class Worker:
         raw = text.strip()
         lowered = raw.lower()
         command = lowered.split()[0] if lowered else ""
+        args = raw[len(command):].strip()
+
+        # Гость (роль только чтение) не может менять ничего: ни /fix, ни
+        # /stop, ни создавать репозитории. Чтение и вопрос — можно.
+        write_commands = {
+            "/stop", "/start", "/fix", "/new", "/newmod", "/cancel", "/publish",
+        }
+        if self.guest and command in write_commands:
+            self.send_reply(sender, "Гостевой доступ только на чтение: эта команда недоступна.")
+            return
 
         if command == "/stop":
             self.state.set_actions(False, by=sender)
@@ -280,11 +349,37 @@ class Worker:
             self.send_reply(sender, self.help_text())
             return
 
+        if command == "/repos":
+            self.send_reply(sender, self.repos_text())
+            return
+
+        if command == "/issues":
+            self.send_reply(sender, self.listing_text(sender, "issues", args))
+            return
+
+        if command == "/prs":
+            self.send_reply(sender, self.listing_text(sender, "prs", args))
+            return
+
+        if command == "/repo":
+            self.send_reply(sender, self.select_repo(sender, args))
+            return
+
+        if command == "/reset":
+            self.state.clear_session(sender)
+            self.history.pop(sender, None)
+            self.send_reply(sender, "Контекст разговора очищен. Начинаем с чистого листа.")
+            return
+
+        if command in ("/new", "/newmod"):
+            self.create_repo_command(sender, args, with_module=(command == "/newmod"))
+            return
+
         if command == "/fix":
             if not self.state.actions_enabled():
                 self.send_reply(sender, "Действия остановлены (/stop). Включи: /start, потом повтори /fix.")
                 return
-            task = raw[len(command):].strip()
+            task = args
             if not task:
                 self.send_reply(sender, "Напиши задачу после команды: /fix почини опечатку в README")
                 return
@@ -296,6 +391,9 @@ class Worker:
             return
 
         if command == "/cancel":
+            if self.guest:
+                self.send_reply(sender, "Гостевой доступ только на чтение.")
+                return
             self.drafts.pop(sender, None)
             self.send_reply(sender, "Черновик правок очищен. В GitHub ничего не уходило.")
             return
@@ -317,14 +415,149 @@ class Worker:
             self.log(f"модель не ответила {sender}: {error}")
             self.send_reply(sender, f"Не смог ответить: {error}")
             return
+        self.remember(sender, "user", raw)
+        self.remember(sender, "assistant", answer)
+        self.send_reply(sender, answer)
+
+    # ---------- история разговора (на диске) ----------
+
+    def remember(self, sender: int, role: str, content: str) -> None:
+        """Дописывает реплику в историю: память worker и state.json.
+
+        На диске — чтобы разговор пережил перезапуск панели. В промпт модели
+        уходят только последние 8 реплик (см. AIClient.reply).
+        """
         self.history.setdefault(sender, []).extend(
-            [
-                {"role": "user", "content": raw},
-                {"role": "assistant", "content": answer},
-            ]
+            [{"role": role, "content": content}]
         )
         self.history[sender] = self.history[sender][-8:]
-        self.send_reply(sender, answer)
+        try:
+            self.state.add_turn(sender, role, content)
+        except Exception as error:
+            self.log(f"история не сохранена: {error}")
+
+    # ---------- команды чтения и создания ----------
+
+    def repos_text(self) -> str:
+        """Список репозиториев в опросе; выбранный помечен звёздочкой."""
+        if not self.repos:
+            return "Репозиториев в опросе нет."
+        lines = ["Репозитории в опросе:"]
+        for repo in self.repos:
+            lines.append("  " + repo)
+        return "\n".join(lines)
+
+    def select_repo(self, sender: int, args: str) -> str:
+        """/repo — показать текущий выбор, /repo owner/name — выбрать для /fix."""
+        current = self.selected_repo.get(sender)
+        wanted = (args or "").strip().lstrip("@")
+        if not wanted:
+            if not current:
+                return ("Репозиторий для /fix не выбран — берётся первый из доступных. "
+                        "Выбрать: /repo owner/repo")
+            return f"Выбранный репозиторий: {current}. Сбросить: /repo auto"
+        if wanted.lower() == "auto":
+            self.selected_repo.pop(sender, None)
+            return "Выбор репозитория сброшен — /fix снова берёт первый доступный."
+        match = None
+        for repo in self.repos:
+            if repo == wanted or repo.split("/")[-1] == wanted:
+                match = repo
+                break
+        if not match:
+            return (
+                f"Репозиторий {wanted!r} не найден в опросе. "
+                f"Доступны: {', '.join(self.repos) or '(список пуст)'}"
+            )
+        self.selected_repo[sender] = match
+        return f"Выбран репозиторий для /fix: {match}"
+
+    def listing_text(self, sender: int, kind: str, args: str) -> str:
+        """/issues и /prs: короткий список открытых (или с аргументом owner/repo)."""
+        if args.strip():
+            match = _REPO_TOKEN.match(args.strip())
+            repo = match.group(1) if match else None
+        else:
+            repo = self.selected_repo.get(sender) or (self.repos[0] if self.repos else None)
+        if not repo:
+            return "Репозиториев в опросе нет."
+        if repo not in self.repos and repo.split("/")[-1] not in [r.split("/")[-1] for r in self.repos]:
+            return f"Репозиторий {repo!r} не в опросе."
+        try:
+            if kind == "issues":
+                rows = self.github.list_issues(repo, state="open", limit=10)
+                title = "Открытые issues"
+            else:
+                rows = self.github.list_pulls(repo, state="open", limit=10)
+                title = "Открытые PR"
+        except Exception as error:
+            return f"Не смог получить список: {error}"
+        if not rows:
+            return f"{title} в {repo}: пусто."
+        lines = [f"{title} в {repo}:"]
+        for row in rows:
+            number = row.get("number", "?")
+            name = " ".join(str(row.get("title") or "").split())[:90]
+            user = ((row.get("user") or {}).get("login")) or "—"
+            if kind == "prs":
+                head = ((row.get("head") or {}).get("ref")) or ""
+                lines.append(f"  #{number} {name} — {user}" + (f" (ветка {head})" if head else ""))
+            else:
+                lines.append(f"  #{number} {name} — {user}")
+        return "\n".join(lines)
+
+    def create_repo_command(self, sender: int, args: str, with_module: bool) -> None:
+        """/new <имя> — пустой репозиторий; /newmod <имя> — сразу с каркасом модуля."""
+        if not self.state.actions_enabled():
+            self.send_reply(sender, "Действия остановлены (/stop). Включи: /start.")
+            return
+        name = (args or "").strip().split()[0] if (args or "").strip() else ""
+        if not name:
+            self.send_reply(
+                sender,
+                "Укажи имя: /new my-bot — пустой репозиторий; "
+                "/newmod my-bot — сразу с каркасом модуля.",
+            )
+            return
+        if not re.fullmatch(r"[A-Za-z0-9._-]{1,100}", name):
+            self.send_reply(sender, "Имя репозитория: латиница, цифры, точка, дефис, подчёркивание.")
+            return
+        try:
+            created = self.create_repo(name, private=True, description=(args or "")[len(name):].strip())
+        except Exception as error:
+            self.send_reply(sender, f"Не смог создать репозиторий: {error}")
+            return
+        if not with_module:
+            self.send_reply(sender, f"Репозиторий {created} создан (приватный, с README) и добавлен в опрос.")
+            return
+        # Каркас модуля: один коммит в main нового репозитория. Это main
+        # репозитория, который мы только что создали сами: Р-14 разрешает
+        # запись только в ветки, поэтому коммитим в ветку от main? Нет —
+        # новый пустой репозиторий без ветки: коммит в main напрямую запрещён
+        # _forbid_protected_write, поэтому создаём ветку и PR невозможно без
+        # базы. Создаём ветку ai/module от main, коммитим каркас и открываем PR.
+        try:
+            template = {
+                path: text.format(name=created.split("/")[-1], description="Модуль панели")
+                for path, text in MODULE_TEMPLATE.items()
+            }
+            branch = "ai/module-init"
+            self.github.create_branch(created, branch, from_branch="main")
+            self.github.commit_files(created, branch, template, "Каркас модуля (Р-11)")
+            number = self.github.open_pull(
+                created, title="Каркас модуля", head=branch, base="main",
+                body="Создано ИИ из Telegram: /newmod. Файлы: " + ", ".join(sorted(template)),
+            )
+            self.send_reply(
+                sender,
+                f"Репозиторий {created} создан с каркасом: module.yaml, bot.py, README.md, "
+                f"requirements.txt, .gitignore. Открыт PR #{number} — смерджи, и модуль готов.",
+            )
+        except Exception as error:
+            self.send_reply(
+                sender,
+                f"Репозиторий {created} создан, но каркас не закоммичен: {error}",
+            )
 
     # ---------- /fix: правки ИИ и публикация в ветку ----------
 
@@ -334,9 +567,39 @@ class Worker:
         Правки идут только в черновик (в памяти), GitHub не трогается, пока
         модель не закончит. После публикации — сводка с кнопками «Да/Нет»;
         мердж в main только по «Да» и зелёному CI (Р-13, Р-16).
+
+        Репозиторий: явно в задаче (/fix @owner/repo задача), иначе выбранный
+        через /repo, иначе первый в опросе.
         """
+        task = task.strip()
+        repo = None
+        match = _REPO_TOKEN.match(task)
+        if match:
+            wanted = match.group(1)
+            rest = (match.group(2) or "").strip()
+            for candidate in self.repos:
+                if candidate == wanted or candidate.split("/")[-1] == wanted:
+                    repo = candidate
+                    break
+            if repo is None:
+                self.send_reply(
+                    sender,
+                    f"Репозиторий {wanted!r} не в опросе. Доступны: "
+                    f"{', '.join(self.repos) or '(список пуст)'}",
+                )
+                return
+            task = rest or task
+        if repo is None:
+            repo = self.selected_repo.get(sender) or (self.repos[0] if self.repos else None)
+        if not repo:
+            self.send_reply(sender, "Нет репозиториев для правки: сначала /new или настрой GITHUB_REPOS.")
+            return
+
         self.drafts[sender] = Draft()
-        self.send_reply(sender, "Берусь. Читаю репозиторий и правлю файлы...")
+        # Модель должна знать, какой репозиторий правит: путь /0/repo/<имя>.
+        short = repo.split("/")[-1]
+        self.cwd[sender] = f"/0/repo/{short}"
+        self.send_reply(sender, f"Берусь. Репозиторий: {repo}. Читаю и правлю файлы...")
 
         try:
             answer = self.ai.reply(
@@ -351,6 +614,9 @@ class Worker:
             self.log(f"/fix модель не ответила {sender}: {error}")
             self.send_reply(sender, f"Модель не смогла: {error}")
             return
+
+        self.remember(sender, "user", f"/fix {task}")
+        self.remember(sender, "assistant", answer[:1000])
 
         draft = self.drafts.get(sender)
         if draft is None or draft.empty:
@@ -569,6 +835,27 @@ class Worker:
         self.handle_callback(self.WEB_USER, f"{'ok' if ok else 'no'}:{plan_id}")
         return {"reply": self.web_drain()}
 
+    def web_history(self) -> list[dict]:
+        """История разговора веб-пользователя (для восстановления страницы)."""
+        return self.state.get_session(self.WEB_USER)
+
+    def web_events_since(self, since: int) -> dict:
+        """Новые события после seq=since — для живого обновления ленты."""
+        fresh = [ev for ev in self.web_events if int(ev.get("seq") or 0) > since]
+        return {"events": fresh, "seq": self.event_seq}
+
+    def set_guest(self, guest: bool) -> None:
+        """Роль текущего запроса: гость только читает и спрашивает.
+
+        Хранится в thread-local: каждый HTTP-запрос обрабатывается своим
+        потоком, и роль одного запроса не должна видна другому.
+        """
+        self._local.guest = bool(guest)
+
+    @property
+    def guest(self) -> bool:
+        return bool(getattr(self._local, "guest", False))
+
     # ---------- инструменты файловой системы для модели ----------
 
     def run_fs_tool(self, sender: int, name: str, args: dict) -> str:
@@ -646,7 +933,17 @@ class Worker:
             "/status — что происходит сейчас\n"
             "/stop — остановить действия ИИ (уведомления продолжат идти)\n"
             "/start — включить действия обратно\n"
-            "/fix <задача> — пока не исполняется\n"
+            "/fix <задача> — ИИ правит файлы, открывает PR и просит подтверждение\n"
+            "/fix @owner/repo <задача> — то же для указанного репозитория\n"
+            "/repo <owner/repo> — выбрать репозиторий для /fix\n"
+            "/repos — список репозиториев в опросе\n"
+            "/issues [owner/repo] — открытые issues\n"
+            "/prs [owner/repo] — открытые pull request'ы\n"
+            "/draft — что лежит в черновике\n"
+            "/cancel — очистить черновик\n"
+            "/new <имя> — создать репозиторий\n"
+            "/newmod <имя> — создать репозиторий с каркасом модуля\n"
+            "/reset — очистить контекст разговора\n"
             "Свободный текст — просто ответ модели."
         )
 
@@ -865,15 +1162,15 @@ class Worker:
         if not self.telegram_enabled:
             # Telegram выключен: событие показываем в веб-чате, чтобы
             # уведомления не пропадали. История — последние 50.
+            self.event_seq += 1
             self.web_events.append(
-                {"time": time.strftime("%H:%M:%S"), "text": message}
+                {"seq": self.event_seq, "time": time.strftime("%H:%M:%S"), "text": message}
             )
             self.web_events[:] = self.web_events[-50:]
             self.state.mark(event.fingerprint, event.key)
             self.sent += 1
             self.log(f"в веб: {event.heading} — {event.short_title[:60]}")
             return
-
         try:
             parts = self.telegram.send_html(message)
         except TelegramError as error:
