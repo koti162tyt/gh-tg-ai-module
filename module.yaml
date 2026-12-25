@@ -12,7 +12,7 @@ description: "Следит за репозиторием GitHub и присыл�
 # через `git clone --depth 1`, тегов в таком клоне нет, и версия должна
 # читаться из файла, а не из git. Совпадение двух значений проверяет
 # smoke_local.py, иначе они разъедутся молча.
-version: "0.4.1"
+version: "0.5.0"
 
 # Точка входа: файл, который раннер запускает отдельным процессом.
 entry: bot.py
@@ -140,3 +140,20 @@ env:
     required: false
     secret: true
     description: "гостевой токен веб-чата: только чтение и вопросы, без /fix, /stop, /new"
+
+  # ---------- логи в хранилище ----------
+  # Под панелью логи автоматически дублируются в collibri-storage
+  # (gh-tg-ai/logs/YYYY-MM-DD.log). Своих токенов не нужно: вызов идёт
+  # через шину панели. LOG_STORAGE=off выключает выгрузку.
+
+  LOG_STORAGE:
+    default: "auto"
+    description: "логи в collibri-storage: auto (под панелью), on, off"
+
+  LOG_STORAGE_PREFIX:
+    default: "gh-tg-ai"
+    description: "префикс пути логов в хранилище"
+
+  LOG_STORAGE_INTERVAL:
+    default: "60"
+    description: "как часто выгружать логи, секунды"

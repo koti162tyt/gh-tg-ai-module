@@ -146,10 +146,25 @@ def run(args: list[str]) -> int:
         )
         return EXIT_FAILED
 
-    # Worker импортируется после настроек: он читает их при создании.
-    from worker import Worker
+    # Логи в хранилище collibri-storage (если модуль работает под панелью):
+    # stdout/stderr дублируются в data/logs/YYYY-MM-DD.log и выгружаются в
+    # gh-tg-ai/logs/YYYY-MM-DD.log. При сбое хранилища модуль работает как
+    # обычно, строки остаются локально. Ставится сразу после ensure_dirs,
+    # чтобы в хранилище попали и строки старта, и все ошибки ниже.
+    log_store = None
+    try:
+        from core import logstore
+
+        log_store = logstore.install_from_env(Path(MODULE_ROOT))
+        if log_store is not None:
+            log(f"логи: {log_store.log_dir} -> {log_store.prefix}/logs/")
+    except Exception as error:  # noqa: BLE001 — хранилище не должно ломать запуск
+        log(f"логи в хранилище не включены: {type(error).__name__}: {error}", "warn")
 
     try:
+        # Worker импортируется после настроек: он читает их при создании.
+        from worker import Worker
+
         worker = Worker(settings)
         worker.describe()
         worker.preflight()
@@ -218,6 +233,16 @@ def run(args: list[str]) -> int:
         log(f"фатальная ошибка: {type(error).__name__}: {error}", "warn")
         traceback.print_exc()
         return EXIT_FAILED
+
+    finally:
+        # Досылаем логи в хранилище при ЛЮБОМ выходе: штатном, по ошибке или
+        # по --check. close() сначала останавливает фоновый поток, потом
+        # делает последнюю выгрузку, поэтому не гоняется с ним.
+        if log_store is not None:
+            try:
+                log_store.close()
+            except Exception:
+                pass
 
 
 def main() -> int:

@@ -3377,6 +3377,105 @@ def test_tool_steps() -> None:
 
 
 # ============================================================
+# Логи в хранилище collibri-storage (раздел [37])
+# ============================================================
+
+def test_logstore() -> None:
+    """Логи дублируются в файл и выгружаются в хранилище; сбой не роняет."""
+    import tempfile
+    import time
+
+    from core.logstore import StorageLog, install_from_env
+
+    print("\n[37] логи в хранилище")
+
+    class FakeStorage:
+        def __init__(self):
+            self.uploaded = {}
+            self.fail = False
+
+        def upload(self, path, content, message=None, sha256=None):
+            if self.fail:
+                raise RuntimeError("нет сети")
+            self.uploaded[path] = content
+            return {"path": path, "size": len(content)}
+
+        def download(self, path):
+            if path not in self.uploaded:
+                raise RuntimeError("404")
+            return self.uploaded[path]
+
+    root = Path(tempfile.mkdtemp(prefix="logstore-"))
+    storage = FakeStorage()
+
+    # 1. Строки из print попадают в файл и в хранилище.
+    log = StorageLog(root, storage, prefix="gh-tg-ai", interval=60)
+    log.install()
+    try:
+        print("первая строка")
+        print("вторая строка")
+        log.flush()
+    finally:
+        log.uninstall()
+    day = time.strftime("%Y-%m-%d")
+    remote = f"gh-tg-ai/logs/{day}.log"
+    check("логи выгружены в хранилище", remote in storage.uploaded,
+          str(list(storage.uploaded)))
+    check("в хранилище попал весь текст",
+          "первая строка" in storage.uploaded[remote].decode("utf-8"),
+          storage.uploaded[remote].decode("utf-8")[:80])
+    local_file = root / "data" / "logs" / f"{day}.log"
+    check("локальный файл лога создан", local_file.exists() and local_file.stat().st_size > 0)
+
+    # 2. Перезапуск: локальный файл короче — докачиваем из хранилища.
+    local_file.write_text("первая строка\n", encoding="utf-8")
+    log2 = StorageLog(root, storage, prefix="gh-tg-ai", interval=60)
+    log2.restore()
+    check("при рестарте лог докачан из хранилища",
+          "вторая строка" in local_file.read_text(encoding="utf-8"),
+          local_file.read_text(encoding="utf-8")[:80])
+
+    # 3. Сбой хранилища не роняет и не теряет строки локально.
+    storage.fail = True
+    log3 = StorageLog(root, storage, prefix="gh-tg-ai", interval=60)
+    log3.install()
+    try:
+        print("строка при сбое")
+        log3.flush()
+    finally:
+        log3.uninstall()
+    check("при сбое строки остаются в локальном файле",
+          "строка при сбое" in local_file.read_text(encoding="utf-8"),
+          local_file.read_text(encoding="utf-8")[-80:])
+    storage.fail = False
+
+    # 4. install_from_env: без шины панели не включается, с шиной — включается.
+    env = {"LOG_STORAGE": "auto"}
+    check("без шины панели лог-хранилище выключено",
+          install_from_env(root, environ=env, storage=storage) is None)
+
+    env = {"LOG_STORAGE": "auto", "PANEL_URL": "http://127.0.0.1:1",
+           "PANEL_INTERNAL_TOKEN": "t"}
+    log4 = install_from_env(root, environ=env, storage=storage)
+    check("с шиной панели лог-хранилище включается", log4 is not None)
+    if log4 is not None:
+        log4.close()
+
+    env = {"LOG_STORAGE": "off", "PANEL_URL": "http://127.0.0.1:1",
+           "PANEL_INTERNAL_TOKEN": "t"}
+    check("LOG_STORAGE=off отключает", install_from_env(root, environ=env, storage=storage) is None)
+
+    # 5. Хвост ограничен MAX_TAIL_BYTES: большой лог не выгружается целиком.
+    big = StorageLog(root, storage, prefix="gh-tg-ai", interval=60, max_tail=100)
+    big_path = root / "data" / "logs" / f"{day}.log"
+    big_path.write_text("x" * 5000, encoding="utf-8")
+    big._dirty.add(day)
+    big.flush()
+    check("выгружается только хвост лога",
+          len(storage.uploaded[remote]) <= 100, str(len(storage.uploaded[remote])))
+
+
+# ============================================================
 # Запуск
 # ============================================================
 
@@ -3438,6 +3537,7 @@ def main() -> int:
         test_webui()
         test_extras()
         test_tool_steps()
+        test_logstore()
     finally:
         server.shutdown()
         server.server_close()
