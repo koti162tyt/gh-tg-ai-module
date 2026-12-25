@@ -18,6 +18,12 @@ import json
 from .github import Issue
 from .http import HttpError, request_json
 
+# Сколько шагов с инструментами максимум в одном ответе. Это предохранитель
+# от бесконечного цикла, а не обычный лимит: модель может листать файлы,
+# сколько нужно, пока действия полезны. Обычно упирается в max_steps
+# (15 неудачных шагов подряд), а не в этот предел.
+MAX_TOOL_CALLS = 100
+
 # Что именно должен сделать бот при получении события.
 KIND_HINTS = {
     "issue": "заявка или идея в issue",
@@ -266,7 +272,7 @@ class AIClient:
         *,
         tools: list[dict] | None = None,
         run_tool=None,
-        max_steps: int = 5,
+        max_steps: int = 15,
         system: str | None = None,
     ) -> str:
         """Отвечает на свободный текст из чата.
@@ -275,9 +281,14 @@ class AIClient:
         бот отвечает. history — прошлые реплики (role/content).
 
         Если переданы tools и run_tool — модель может сначала посмотреть
-        файлы репозиториев (ls, cd, cat, pwd), а потом ответить. Цикл
-        ограничен max_steps: без предела модель может бесконечно листать
-        файлы и жечь лимит GitHub.
+        файлы репозиториев (ls, cd, cat, pwd), а потом ответить.
+
+        Счётчик: max_steps — сколько НЕУДАЧНЫХ шагов подряд терпим, прежде
+        чем просить финальный ответ без инструментов. Успешный инструмент
+        (ls, cat, edit_file и т.д.) сбрасывает его в ноль, поэтому модель
+        может долго листать файлы, пока действия полезны. Общий предохранитель
+        MAX_TOOL_CALLS не даёт уйти в бесконечность, даже если действия
+        успешны.
 
         system — свой системный промпт (для /fix), по умолчанию CHAT_SYSTEM_PROMPT.
         """
@@ -292,7 +303,9 @@ class AIClient:
             return self.complete(messages)
 
         # ---------- цикл инструментов ----------
-        for _ in range(max_steps):
+        failures = 0        # подряд неудачных шагов (без успешного инструмента)
+        tool_calls_made = 0  # всего вызовов — предохранитель
+        for _ in range(MAX_TOOL_CALLS):
             message = self._chat(messages, tools=tools)
             calls = message.get("tool_calls") or []
             content = _content_text(message.get("content")).strip()
@@ -311,6 +324,7 @@ class AIClient:
                     "tool_calls": calls,
                 }
             )
+            any_success = False
             for call in calls:
                 function = call.get("function") or {}
                 name = str(function.get("name") or "")
@@ -323,6 +337,9 @@ class AIClient:
                     result = run_tool(name, args)
                 except Exception as error:  # noqa: BLE001 — текст ошибки идёт модели
                     result = f"ошибка: {error}"
+                tool_calls_made += 1
+                if not str(result).startswith("ошибка:"):
+                    any_success = True
                 messages.append(
                     {
                         "role": "tool",
@@ -330,6 +347,11 @@ class AIClient:
                         "content": str(result)[:8000],
                     }
                 )
+
+            # Успешный инструмент — счётчик сбрасывается; нет — копим.
+            failures = 0 if any_success else failures + 1
+            if failures >= max_steps:
+                break
 
         # Шаги кончились: просим финальный ответ уже без инструментов,
         # чтобы модель не могла уйти в новый круг.

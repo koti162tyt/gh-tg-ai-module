@@ -3323,6 +3323,60 @@ def test_extras() -> None:
 
 
 # ============================================================
+# Счётчик шагов с инструментами (раздел [36])
+# ============================================================
+
+def test_tool_steps() -> None:
+    """Успешный инструмент сбрасывает счётчик; 15 неудач подряд — стоп."""
+    from core.ai import AIClient, MAX_TOOL_CALLS
+
+    print("\n[36] счётчик шагов с инструментами")
+
+    class AlwaysTool(AIClient):
+        """Модель всегда просит инструмент и никогда не отвечает текстом."""
+
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            self.calls = 0
+
+        def _chat(self, messages, tools=None):
+            self.calls += 1
+            return {"tool_calls": [{"id": "c1", "function": {"name": "ls", "arguments": "{}"}}],
+                    "content": ""}
+
+        def complete(self, messages):
+            return "финальный ответ"
+
+    ai = AlwaysTool("k", "http://x", "m")
+
+    def ok_tool(name, args):
+        return "файл"
+
+    ai.reply("го", tools=[{"type": "function"}], run_tool=ok_tool)
+    check("успешные инструменты идут до предохранителя MAX_TOOL_CALLS",
+          ai.calls == MAX_TOOL_CALLS, str(ai.calls))
+
+    ai2 = AlwaysTool("k", "http://x", "m")
+
+    def fail_tool(name, args):
+        return "ошибка: файла нет"
+
+    ai2.reply("го", tools=[{"type": "function"}], run_tool=fail_tool)
+    check("15 неудач подряд — цикл остановлен на 15 шагах", ai2.calls == 15, str(ai2.calls))
+
+    ai3 = AlwaysTool("k", "http://x", "m")
+    seq = {"i": 0}
+
+    def mixed_tool(name, args):
+        seq["i"] += 1
+        return "ошибка: нет" if seq["i"] % 2 else "файл"
+
+    ai3.reply("го", tools=[{"type": "function"}], run_tool=mixed_tool)
+    check("успешный инструмент сбрасывает счётчик (ушёл дальше 15)",
+          ai3.calls == MAX_TOOL_CALLS, str(ai3.calls))
+
+
+# ============================================================
 # Запуск
 # ============================================================
 
@@ -3383,6 +3437,7 @@ def main() -> int:
         test_fix_flow(base, temp_dir)
         test_webui()
         test_extras()
+        test_tool_steps()
     finally:
         server.shutdown()
         server.server_close()

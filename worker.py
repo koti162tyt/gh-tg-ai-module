@@ -608,7 +608,7 @@ class Worker:
                 tools=FS_TOOLS,
                 run_tool=lambda name, args: self.run_fs_tool(sender, name, args),
                 system=FIX_SYSTEM_PROMPT,
-                max_steps=12,
+                max_steps=15,
             )
         except Exception as error:
             self.log(f"/fix модель не ответила {sender}: {error}")
