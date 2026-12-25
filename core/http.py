@@ -23,6 +23,18 @@ DEFAULT_TIMEOUT = 30.0
 RETRY_STATUSES = (429, 500, 502, 503, 504)
 MAX_ATTEMPTS = 3
 
+# 429 — «провайдер перегружен / лимит запросов»: это временно, и ждать
+# стоит дольше. Поэтому на 429 попыток больше — 15, как и шагов
+# инструментов. Без Retry-After пауза растёт до 5 секунд, с заголовком
+# сервера — до 30 секунд; 15 попыток укладываются примерно в минуту.
+RETRY_429_ATTEMPTS = 15
+RETRY_429_DEFAULT_CAP = 5.0
+RETRY_429_HEADER_CAP = 30.0
+
+# Сон вынесен в переменную: тесты подменяют его на пустую функцию, чтобы
+# 15 пауз не растягивали прогон, а production спит как обычно.
+_sleep = time.sleep
+
 # Повторять имеет смысл только идемпотентные запросы. POST в Telegram
 # (sendMessage) повторить безопасно нельзя: он может отправить сообщение
 # дважды. Такие запросы делаются один раз, а повтором занимается следующий
@@ -87,10 +99,10 @@ def _retry_delay(error: urllib.error.HTTPError, attempt: int) -> float:
     header = error.headers.get("Retry-After") if error.headers else None
     if header:
         try:
-            return min(30.0, max(1.0, float(header)))
+            return min(RETRY_429_HEADER_CAP, max(1.0, float(header)))
         except ValueError:
             pass
-    return 1.5 * (attempt + 1)
+    return min(RETRY_429_DEFAULT_CAP, 1.5 * (attempt + 1))
 
 
 def _retry_after_header(error: urllib.error.HTTPError) -> float | None:
@@ -161,11 +173,14 @@ def request_json(
         method.upper() in IDEMPOTENT_METHODS
         or (retry_safe and method.upper() == "POST")
     )
-    attempt_limit = MAX_ATTEMPTS if repeatable else 1
-    for attempt in range(attempt_limit):
+    base_limit = MAX_ATTEMPTS if repeatable else 1
+    attempt_limit = base_limit
+    attempt = 0
+    while attempt < attempt_limit:
         request = urllib.request.Request(
             url, data=body, headers=request_headers, method=method.upper()
         )
+        attempt += 1
         try:
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 text = response.read().decode("utf-8", errors="replace")
@@ -194,17 +209,21 @@ def request_json(
             last_error = HttpError(
                 url, error.code, text, _retry_after_header(error)
             )
+            # 429 — «перегружен/лимит»: ждём дольше и пробуем до 15 раз.
+            # 5xx — обычный сбой: остаётся 3 попытки.
+            if error.code == 429 and repeatable:
+                attempt_limit = RETRY_429_ATTEMPTS
             if (
                 error.code in RETRY_STATUSES
-                and attempt + 1 < attempt_limit
+                and attempt < attempt_limit
             ):
-                time.sleep(_retry_delay(error, attempt))
+                _sleep(_retry_delay(error, attempt - 1))
                 continue
             raise last_error from error
         except (urllib.error.URLError, TimeoutError, OSError) as error:
             last_error = HttpError(url, 0, str(error))
-            if attempt + 1 < attempt_limit:
-                time.sleep(1.5 * (attempt + 1))
+            if attempt < attempt_limit:
+                _sleep(1.5 * attempt)
                 continue
             raise last_error from error
 

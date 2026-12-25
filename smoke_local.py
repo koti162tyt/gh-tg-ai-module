@@ -3476,6 +3476,88 @@ def test_logstore() -> None:
 
 
 # ============================================================
+# Повторы на 429: 15 попыток (раздел [38])
+# ============================================================
+
+def test_429_retries() -> None:
+    """HTTP 429 от провайдера: 15 попыток на модель и GET, но не Telegram POST."""
+    from core import http as http_mod
+    from core.ai import AIClient, AIError
+    from core.http import RETRY_429_ATTEMPTS, MAX_ATTEMPTS, HttpError, request_json
+
+    print("\n[38] 429: 15 попыток")
+
+    # Сон отключаем: 15 пауз растянули бы прогон на минуты.
+    slept = []
+    original_sleep = http_mod._sleep
+    http_mod._sleep = lambda seconds: slept.append(seconds)
+    try:
+        class Always429(StubHandler):
+            def do_GET(self) -> None:
+                self._count("get")
+                self._json({"message": "overloaded"}, 429)
+
+            def do_POST(self) -> None:
+                self._drain()
+                self._count("post")
+                self._json({"error": {"message": "capacity is exhausted"}}, 429)
+
+        base = serve_stub(Always429)
+
+        # 1. GET на 429: 15 попыток.
+        try:
+            request_json("GET", base + "/x", timeout=5)
+        except HttpError as error:
+            check("GET на 429 — 15 попыток", error.status == 429, str(error)[:120])
+        check("GET на 429 сделал 15 запросов",
+              Always429.counters.get("get") == RETRY_429_ATTEMPTS,
+              str(Always429.counters))
+        check("пауза между попытками была", len(slept) == RETRY_429_ATTEMPTS - 1,
+              str(len(slept)))
+
+        # 2. Модель (POST retry_safe) на 429: тоже 15 попыток.
+        Always429.counters = {}
+        try:
+            AIClient("key", base, "model").complete([{"role": "user", "content": "x"}])
+        except AIError as error:
+            check("модель на 429: 15 попыток", "попыток: 15" in str(error), str(error)[:160])
+        else:
+            check("модель на 429: 15 попыток", False, "исключения не было")
+        check("модель на 429 сделала 15 запросов",
+              Always429.counters.get("post") == RETRY_429_ATTEMPTS,
+              str(Always429.counters))
+
+        # 3. Telegram POST (sendMessage, не retry_safe) — по-прежнему 1 попытка.
+        from core.telegram import TelegramClient, TelegramError
+
+        Always429.counters = {}
+        try:
+            TelegramClient("1:token", "-100", base).send_html("привет")
+        except TelegramError:
+            pass
+        check("Telegram POST на 429 не повторяется",
+              Always429.counters.get("post") == 1,
+              str(Always429.counters))
+
+        # 4. 5xx остаётся 3 попытки, а не 15.
+        class Always500(StubHandler):
+            def do_GET(self) -> None:
+                self._count("get")
+                self._json({"message": "boom"}, 500)
+
+        base500 = serve_stub(Always500)
+        try:
+            request_json("GET", base500 + "/x", timeout=5)
+        except HttpError:
+            pass
+        check("5xx по-прежнему 3 попытки",
+              Always500.counters.get("get") == MAX_ATTEMPTS,
+              str(Always500.counters))
+    finally:
+        http_mod._sleep = original_sleep
+
+
+# ============================================================
 # Запуск
 # ============================================================
 
@@ -3538,6 +3620,7 @@ def main() -> int:
         test_extras()
         test_tool_steps()
         test_logstore()
+        test_429_retries()
     finally:
         server.shutdown()
         server.server_close()

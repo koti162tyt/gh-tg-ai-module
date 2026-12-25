@@ -173,7 +173,15 @@ class AIClient:
                 retry_safe=True,
             )
         except HttpError as error:
-            raise AIError(self._explain(error)) from error
+            hint = self._explain(error)
+            # На 429 провайдер перегружен: http.py уже сделал 15 попыток с
+            # паузами. Сообщаем это человеку, чтобы он знал, что модуль не
+            # сдался с первого раза, и повторил позже.
+            if error.status == 429:
+                from .http import RETRY_429_ATTEMPTS
+
+                hint = f"{hint} (попыток: {RETRY_429_ATTEMPTS})"
+            raise AIError(hint) from error
 
         # Ответ обязан быть объектом: OpenAI-совместимые прокси и заглушки
         # иногда отдают список. Без этой проверки из complete() вылетал бы
