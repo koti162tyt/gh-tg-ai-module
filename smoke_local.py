@@ -3582,15 +3582,20 @@ def test_error_traceback() -> None:
           d.lines == ["просто сообщение"], str(d.lines))
 
     d.lines.clear()
+    import io
+    from contextlib import redirect_stdout
+
+    captured = io.StringIO()
     try:
         try:
             raise ValueError("низ")
         except ValueError as low:
             raise RuntimeError("верх") from low
     except RuntimeError as error:
-        d.log_error("не удалось сделать шаг", error)
+        with redirect_stdout(captured):
+            d.log_error("не удалось сделать шаг", error)
 
-    text = "\n".join(d.lines)
+    text = "\n".join(d.lines) + "\n" + captured.getvalue()
     check("первая строка — сообщение об ошибке", d.lines[0] == "не удалось сделать шаг",
           d.lines[0][:80])
     check("трейсбек напечатан", "Traceback (most recent call last)" in text, text[:120])
