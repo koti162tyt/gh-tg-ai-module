@@ -209,6 +209,26 @@ class Worker:
         if self.settings.log_level == "debug" or not message.startswith("debug:"):
             print(f"[worker] {message}", flush=True)
 
+    def log_error(self, message: str, error: BaseException | None = None) -> None:
+        """Пишет ошибку и подробный трейсбек: весь стек и цепочку причин.
+
+        Одна строка «...: ошибка» не говорит, ГДЕ именно она возникла. При
+        разборе сбоя по логу (из панели или из хранилища) нужен стек вызовов
+        и вложенные причины (`raise ... from ...`), иначе остаётся только
+        переспрашивать. Трейсбек идёт в тот же поток, что и остальной лог,
+        поэтому попадает и в панель, и в хранилище.
+        """
+        self.log(message)
+        if error is None:
+            return
+        import traceback
+
+        details = "".join(
+            traceback.format_exception(type(error), error, error.__traceback__)
+        ).rstrip()
+        for line in details.splitlines():
+            print(f"[worker]   {line}", flush=True)
+
     # ---------- входящий канал ----------
 
     def allowed_user(self, user_id: int) -> bool:
@@ -272,7 +292,7 @@ class Worker:
                             self.handle_callback(int(cb_from), cb_data)
                         except Exception as error:
                             self.failed += 1
-                            self.log(f"не смог обработать кнопку от {cb_from}: {error}")
+                            self.log_error(f"не смог обработать кнопку от {cb_from}: {error}", error)
                 inbox.setdefault("ids", {})[str(update_id)] = int(time.time())
                 inbox["offset"] = max(int(inbox.get("offset") or 0), update_id)
                 self.state.dirty = True
@@ -297,7 +317,7 @@ class Worker:
                     except Exception as error:
                         # Ответ не должен ронять тик и мешать уведомлениям.
                         self.failed += 1
-                        self.log(f"не смог ответить {sender}: {error}")
+                        self.log_error(f"не смог ответить {sender}: {error}", error)
 
             inbox.setdefault("ids", {})[str(update_id)] = int(time.time())
             inbox["offset"] = max(int(inbox.get("offset") or 0), update_id)
@@ -412,7 +432,7 @@ class Worker:
                 run_tool=lambda name, args: self.run_fs_tool(sender, name, args),
             )
         except Exception as error:
-            self.log(f"модель не ответила {sender}: {error}")
+            self.log_error(f"модель не ответила {sender}: {error}", error)
             self.send_reply(sender, f"Не смог ответить: {error}")
             return
         self.remember(sender, "user", raw)
@@ -434,7 +454,7 @@ class Worker:
         try:
             self.state.add_turn(sender, role, content)
         except Exception as error:
-            self.log(f"история не сохранена: {error}")
+            self.log_error(f"история не сохранена: {error}", error)
 
     # ---------- команды чтения и создания ----------
 
@@ -611,7 +631,7 @@ class Worker:
                 max_steps=15,
             )
         except Exception as error:
-            self.log(f"/fix модель не ответила {sender}: {error}")
+            self.log_error(f"/fix модель не ответила {sender}: {error}", error)
             self.send_reply(sender, f"Модель не смогла: {error}")
             return
 
@@ -671,7 +691,7 @@ class Worker:
             )
         except Exception as error:
             self.failed += 1
-            self.log(f"публикация черновика не удалась: {error}")
+            self.log_error(f"публикация черновика не удалась: {error}", error)
             self.send_reply(sender, f"Не смог опубликовать: {error}")
             return
 
@@ -709,7 +729,7 @@ class Worker:
                 to=sender,
             )
         except Exception as error:
-            self.log(f"сводка с кнопками не отправлена: {error}")
+            self.log_error(f"сводка с кнопками не отправлена: {error}", error)
             self.send_reply(sender, text)
 
     def handle_callback(self, sender: int, data: str) -> None:
@@ -740,7 +760,7 @@ class Worker:
             try:
                 result = self.github.merge_pull(repo, number)
             except Exception as error:
-                self.log(f"мердж PR #{number} отклонён: {error}")
+                self.log_error(f"мердж PR #{number} отклонён: {error}", error)
                 self.send_reply(sender, f"Мердж отклонён: {error}")
                 return
             self.state.drop_pending(plan_id)
@@ -761,7 +781,7 @@ class Worker:
             self.telegram.send_html(text, to=chat_id, parse_mode=None)
         except Exception as error:
             self.failed += 1
-            self.log(f"не смог отправить ответ {chat_id}: {error}")
+            self.log_error(f"не смог отправить ответ {chat_id}: {error}", error)
 
     # ---------- веб-интерфейс (core/webui.py) ----------
 
@@ -812,7 +832,7 @@ class Worker:
             self.handle_command(self.WEB_USER, text)
         except Exception as error:
             self.failed += 1
-            self.log(f"веб-сообщение не обработано: {error}")
+            self.log_error(f"веб-сообщение не обработано: {error}", error)
             return {"reply": f"Ошибка: {error}", "error": str(error)}
         plan = self.web_last_plan()
         reply = self.web_drain()
@@ -989,10 +1009,10 @@ class Worker:
                 try:
                     self.telegram.delete_webhook()
                 except Exception as error:
-                    self.log(f"не смог снять вебхук: {error}")
+                    self.log_error(f"не смог снять вебхук: {error}", error)
             except Exception as error:
                 self.telegram_enabled = False
-                self.log(f"Telegram недоступен ({error}) — работаю без него, веб-чат доступен")
+                self.log_error(f"Telegram недоступен ({error}) — работаю без него, веб-чат доступен", error)
 
         # Дешёвая проверка модели: если она падает, модуль всё равно работает,
         # но об этом стоит сказать в логе сразу, а не на первом issue.
@@ -1006,7 +1026,7 @@ class Worker:
             self.log(f"провайдер {self.settings.ai_provider}/{self.settings.ai_model}: отвечает ({probe[:40]})")
         except AIError as error:
             if self.settings.ai_fail_open:
-                self.log(f"провайдер недоступен, работаю без сводок: {error}")
+                self.log_error(f"провайдер недоступен, работаю без сводок: {error}", error)
             else:
                 raise
 
@@ -1027,7 +1047,7 @@ class Worker:
                 # Ошибка Telegram не должна убивать процесс и не должна лишать
                 # владельца уведомлений по GitHub. Пишем и продолжаем.
                 self.failed += 1
-                self.log(f"Telegram недоступен при приёме сообщений: {error}")
+                self.log_error(f"Telegram недоступен при приёме сообщений: {error}", error)
 
         # Новые репозитории подхватываются сами: владелец создал репозиторий
         # через GitHub — модуль увидит его без перезапуска панели.
@@ -1045,7 +1065,7 @@ class Worker:
                 # тик. Один упавший репозиторий не должен лишать остальные
                 # опроса — поэтому ошибка ловится внутри цикла по репозиториям.
                 self.failed += 1
-                self.log(f"GitHub недоступен для {repo}, пропускаю его в этом тике: {error}")
+                self.log_error(f"GitHub недоступен для {repo}, пропускаю его в этом тике: {error}", error)
                 continue
             events.extend(found)
 
@@ -1142,7 +1162,7 @@ class Worker:
                 event.last_comment = text
             except Exception as error:
                 # Комментарий — украшение сообщения, не повод не отправить его.
-                self.log(f"комментарий не получен для {event.heading}: {error}")
+                self.log_error(f"комментарий не получен для {event.heading}: {error}", error)
 
         summary, advice = "", ""
         try:
@@ -1150,7 +1170,7 @@ class Worker:
             summary, advice = parse_summary(answer)
         except AIError as error:
             self.ai_failures += 1
-            self.log(f"сводка не получена для {event.heading}: {error}")
+            self.log_error(f"сводка не получена для {event.heading}: {error}", error)
             if not self.settings.ai_fail_open:
                 # fail-closed: событие не отправляем и не помечаем — попробуем
                 # ещё раз следующим тиком, когда провайдер оживёт.
@@ -1176,7 +1196,7 @@ class Worker:
         except TelegramError as error:
             self.failed += 1
             # Не помечаем: событие останется новым и уйдёт в следующий раз.
-            self.log(f"отправка не удалась для {event.heading}: {error}")
+            self.log_error(f"отправка не удалась для {event.heading}: {error}", error)
             return
 
         self.state.mark(event.fingerprint, event.key)
@@ -1204,7 +1224,7 @@ class Worker:
         try:
             found = self.github.list_repos()
         except Exception as error:
-            self.log(f"автообнаружение репозиториев не удалось: {error}")
+            self.log_error(f"автообнаружение репозиториев не удалось: {error}", error)
             return []
 
         added = [repo for repo in found if repo not in self.repos]

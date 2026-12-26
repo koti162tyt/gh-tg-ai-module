@@ -3558,6 +3558,55 @@ def test_429_retries() -> None:
 
 
 # ============================================================
+# Подробные трейсбеки в логах (раздел [39])
+# ============================================================
+
+def test_error_traceback() -> None:
+    """Ошибки пишутся в лог со стеком вызовов и цепочкой причин."""
+    from worker import Worker
+
+    print("\n[39] подробные трейсбеки в логах")
+
+    class Dummy:
+        log_error = Worker.log_error
+
+        def __init__(self):
+            self.lines = []
+
+        def log(self, message):
+            self.lines.append(message)
+
+    d = Dummy()
+    d.log_error("просто сообщение")
+    check("без исключения трейсбека нет",
+          d.lines == ["просто сообщение"], str(d.lines))
+
+    d.lines.clear()
+    try:
+        try:
+            raise ValueError("низ")
+        except ValueError as low:
+            raise RuntimeError("верх") from low
+    except RuntimeError as error:
+        d.log_error("не удалось сделать шаг", error)
+
+    text = "\n".join(d.lines)
+    check("первая строка — сообщение об ошибке", d.lines[0] == "не удалось сделать шаг",
+          d.lines[0][:80])
+    check("трейсбек напечатан", "Traceback (most recent call last)" in text, text[:120])
+    check("стек вызовов содержит файл", "smoke_local.py" in text, text[:200])
+    check("в трейсбеке обе причины", "ValueError" in text and "RuntimeError" in text,
+          text[-200:])
+    check("цепочка причин показана", "direct cause" in text, text[:200])
+
+    # Обработчики ошибок worker должны пользоваться log_error, а не одной
+    # строкой — иначе трейсбек снова пропадёт из логов.
+    src = (MODULE_ROOT / "worker.py").read_text(encoding="utf-8")
+    check("обработчики worker пишут трейсбек", src.count("self.log_error(") >= 19,
+          str(src.count("self.log_error(")))
+
+
+# ============================================================
 # Запуск
 # ============================================================
 
@@ -3621,6 +3670,7 @@ def main() -> int:
         test_tool_steps()
         test_logstore()
         test_429_retries()
+        test_error_traceback()
     finally:
         server.shutdown()
         server.server_close()

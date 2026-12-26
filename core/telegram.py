@@ -13,6 +13,8 @@
 
 from __future__ import annotations
 
+import traceback
+
 import re
 
 from .http import DEFAULT_TIMEOUT, HttpError, request_json
@@ -239,6 +241,7 @@ class TelegramClient:
                                 f"даже без разметки: {retry_error}",
                                 flush=True,
                             )
+                            traceback.print_exc()
                             break
                     else:
                         last_error = error
@@ -246,6 +249,7 @@ class TelegramClient:
                             f"[telegram] {chat} не получил часть {index}/{len(parts)}: {error}",
                             flush=True,
                         )
+                        traceback.print_exc()
                         break
                 if not data.get("ok"):
                     last_error = TelegramError(

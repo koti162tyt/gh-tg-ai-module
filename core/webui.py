@@ -419,6 +419,12 @@ class Handler(BaseHTTPRequestHandler):
                 result = worker.web_confirm(plan_id, ok)
                 return self._json(result)
         except Exception as error:  # noqa: BLE001 — веб не должен падать от ошибки worker
+            # Подробный трейсбек в лог: по нему видно, где упал обработчик,
+            # а клиенту уходит короткий текст.
+            import traceback
+
+            print(f"[webui] ошибка запроса {path}: {error}", flush=True)
+            traceback.print_exc()
             return self._json({"error": str(error)[:500]}, 500)
         finally:
             self._role(worker, False)

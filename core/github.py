@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import base64
 import re
+import traceback
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
@@ -808,6 +809,7 @@ class GitHubClient:
             except Exception as error:
                 sources_failed += 1
                 print(f"[github] issues для {repo}: {error}", flush=True)
+                traceback.print_exc()
 
         if "release" in events:
             active_sources += 1
@@ -816,6 +818,7 @@ class GitHubClient:
             except Exception as error:
                 sources_failed += 1
                 print(f"[github] releases для {repo}: {error}", flush=True)
+                traceback.print_exc()
 
         if "push" in events:
             active_sources += 1
@@ -824,6 +827,7 @@ class GitHubClient:
             except Exception as error:
                 sources_failed += 1
                 print(f"[github] commits для {repo}: {error}", flush=True)
+                traceback.print_exc()
 
         if not items and sources_failed and sources_failed == active_sources:
             raise GitHubError(f"ни один источник событий не ответил для {repo}")
