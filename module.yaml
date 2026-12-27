@@ -157,3 +157,12 @@ env:
   LOG_STORAGE_INTERVAL:
     default: "60"
     description: "как часто выгружать логи, секунды"
+
+# Проверки модуля для CI ядра Collibri. Офлайн: без токенов и без сети.
+# smoke_local.py поднимает локальный HTTP-сервер на 127.0.0.1 (заглушки
+# GitHub, Telegram и провайдера), внешние сервисы не нужны.
+checks:
+  - name: compile
+    run: python -m py_compile bot.py worker.py link.py storage_client.py smoke_local.py core/__init__.py core/ai.py core/config.py core/format.py core/github.py core/http.py core/logstore.py core/repofs.py core/state.py core/telegram.py core/webui.py
+  - name: smoke
+    run: python smoke_local.py

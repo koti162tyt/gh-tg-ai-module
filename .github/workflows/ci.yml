@@ -1,0 +1,47 @@
+# CI модуля по контракту ядра Collibri: те же команды, что в module.yaml -> checks.
+#
+# Проверки офлайн: smoke_local.py поднимает локальный HTTP-сервер на
+# 127.0.0.1 (заглушки GitHub, Telegram и провайдера), ни токенов, ни сети
+# не нужно. Код возврата 0 = успех.
+#
+# Зависимостей у модуля нет (requirements.txt пуст), поэтому шага установки
+# нет. Используются только checkout и setup-python; права — только чтение.
+# tests.yml и compile.yml оставлены: они проверяют то же самое по отдельности,
+# а этот workflow один повторяет проверки ядра (checks) на матрице версий.
+
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: checks / Python ${{ matrix.python-version }}
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - name: Забрать репозиторий
+        uses: actions/checkout@v4
+
+      - name: Поставить Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      # checks[0]: компиляция всех файлов модуля.
+      - name: Компиляция
+        run: python -m py_compile bot.py worker.py link.py storage_client.py smoke_local.py core/__init__.py core/ai.py core/config.py core/format.py core/github.py core/http.py core/logstore.py core/repofs.py core/state.py core/telegram.py core/webui.py
+
+      # checks[1]: офлайн-проверки модуля (локальные заглушки вместо сервисов).
+      - name: Офлайн-проверки
+        run: python smoke_local.py
