@@ -23,7 +23,7 @@ import time
 from pathlib import Path
 
 DEFAULT_PREFIX = "gh-tg-ai"
-DEFAULT_INTERVAL = 60.0
+DEFAULT_INTERVAL = 600.0
 # Сколько последних байт дня выгружаем: файл в хранилище не должен расти
 # без предела, а старые строки всё равно не поместятся в «хвост» лога.
 MAX_TAIL_BYTES = 400_000
