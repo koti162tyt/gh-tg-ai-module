@@ -25,6 +25,14 @@ PROVIDER_PRESETS: dict[str, tuple[str, str]] = {
     "ollama": ("http://127.0.0.1:11434/v1", "llama3.1"),
 }
 
+# Провайдер «через ретранслятор»: запрос идёт не напрямую в API, а через
+# шину панели к модулю retro-slave-module (OpenAI-совместимый прокси к
+# Token Harbor). Порт и ключ соседа модуль не знает: панель переправляет
+# вызов /link/call/<key>/... сама, ключ Token Harbor лежит в AI_API_KEY.
+RETRO_PROVIDER = "retro"
+RETRO_MODULE_KEY = "retro-slave-module"
+RETRO_PATH = "/v1/chat/completions"
+
 # События GitHub, которые модуль умеет превращать в уведомление.
 SUPPORTED_EVENTS = ("issues", "issue_comment", "pull_request", "release", "push")
 
@@ -295,6 +303,12 @@ class Settings:
     web_token: str = ""
     web_guest_token: str = ""
 
+    # Ретранслятор (провайдер retro): адрес шины панели, внутренний токен и
+    # ключ модуля-соседа. Пусто — шина недоступна, модуль работает напрямую.
+    ai_panel_url: str = ""
+    ai_panel_token: str = ""
+    ai_retro_module: str = "retro-slave-module"
+
     @classmethod
     def from_env(cls, root: Path) -> "Settings":
         """Собирает настройки и падает с понятной ошибкой на первом же пропуске."""
@@ -302,11 +316,15 @@ class Settings:
         preset_url, preset_model = PROVIDER_PRESETS.get(provider, ("", ""))
 
         base_url = _text("AI_BASE_URL") or preset_url
-        if not base_url:
+        if provider == RETRO_PROVIDER:
+            # Через ретранслятор: адрес API не нужен и не должен уводить
+            # запрос напрямую. Пустой base_url — сигнал AIClient идти в шину.
+            base_url = ""
+        if not base_url and provider != RETRO_PROVIDER:
             raise ConfigError(
                 f"неизвестный провайдер AI_PROVIDER={provider!r} — задай AI_BASE_URL "
                 f"с адресом OpenAI-совместимого API или выбери один из: "
-                f"{', '.join(PROVIDER_PRESETS)}"
+                f"{', '.join(PROVIDER_PRESETS)}, {RETRO_PROVIDER} (через шину панели)"
             )
 
         # Обязательные переменные проверяем первыми и в порядке, в котором о
@@ -366,6 +384,9 @@ class Settings:
             log_level=log_level,
             web_token=(_text("WEB_TOKEN") or _text("PANEL_TOKEN") or "").strip(),
             web_guest_token=(_text("WEB_GUEST_TOKEN") or "").strip(),
+            ai_panel_url=(_text("PANEL_URL") or "").rstrip("/"),
+            ai_panel_token=(_text("PANEL_INTERNAL_TOKEN") or "").strip(),
+            ai_retro_module=(_text("AI_RETRO_MODULE") or RETRO_MODULE_KEY).strip(),
         )
 
     # ---------- служебное ----------
@@ -397,7 +418,13 @@ class Settings:
             ),
             ("провайдер", self.ai_provider),
             ("модель", self.ai_model or "по умолчанию"),
-            ("адрес API", self.ai_base_url),
+            ("адрес API", self.ai_base_url or "через шину панели"),
+            (
+                "ретранслятор",
+                self.ai_retro_module
+                if self.ai_panel_url and self.ai_panel_token
+                else "шина не настроена",
+            ),
             ("интервал опроса", f"{self.poll_seconds:g} с"),
             ("GITHUB_TOKEN", mask_secret(self.github_token)),
             ("TELEGRAM_BOT_TOKEN", mask_secret(self.telegram_token)),

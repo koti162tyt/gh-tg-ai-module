@@ -12,7 +12,7 @@ description: "Следит за репозиторием GitHub и присыл�
 # через `git clone --depth 1`, тегов в таком клоне нет, и версия должна
 # читаться из файла, а не из git. Совпадение двух значений проверяет
 # smoke_local.py, иначе они разъедутся молча.
-version: "0.5.3"
+version: "0.6.0"
 
 # Точка входа: файл, который раннер запускает отдельным процессом.
 entry: bot.py
@@ -69,10 +69,14 @@ env:
 
   AI_PROVIDER:
     default: "openai"
-    description: "openai | deepseek | openrouter | ollama; для другого OpenAI-совместимого задай AI_BASE_URL"
+    description: "openai | deepseek | openrouter | ollama | retro; retro — через ретранслятор retro-slave-module по шине панели (ключ Token Harbor — в AI_API_KEY, модель — в AI_MODEL)"
 
   AI_BASE_URL:
-    description: "адрес API провайдера; пусто — берётся из профиля AI_PROVIDER"
+    description: "адрес API провайдера; пусто — берётся из профиля AI_PROVIDER; для retro не используется (запрос идёт через шину панели)"
+
+  AI_RETRO_MODULE:
+    default: "retro-slave-module"
+    description: "ключ модуля-ретранслятора в панели (AI_PROVIDER=retro)"
 
   AI_MODEL:
     default: "gpt-4o-mini"

@@ -127,6 +127,9 @@ class Worker:
             max_tokens=settings.ai_max_tokens,
             timeout=settings.ai_timeout,
             language=settings.ai_language,
+            panel_url=settings.ai_panel_url,
+            panel_token=settings.ai_panel_token,
+            retro_module=settings.ai_retro_module,
         )
         self.state = state or State.load(settings.state_path)
 

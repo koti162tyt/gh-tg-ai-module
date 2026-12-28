@@ -143,6 +143,31 @@ modules:
 `WEB_GUEST_TOKEN` — гость: тот же чат, но только чтение и вопросы, без
 `/fix`, `/stop`, `/start`, `/new`, `/newmod`.
 
+### Провайдер через ретранслятор (retro-slave-module)
+
+Модуль умеет получать ответы модели через ретранслятор Token Harbor
+(`retro-slave-module`) по шине панели Collibri, а не напрямую в API.
+
+Включение — без правок кода, переменными окружения:
+
+| Переменная | Что это |
+|---|---|
+| `AI_PROVIDER` | `retro` — идти через шину панели к `retro-slave-module` |
+| `AI_API_KEY` | ключ Token Harbor (уходит в `Authorization: Bearer <ключ>`) |
+| `AI_MODEL` | модель у Token Harbor |
+| `AI_RETRO_MODULE` | ключ модуля-ретранслятора в панели (по умолчанию `retro-slave-module`) |
+
+Как идёт запрос: `POST {PANEL_URL}/link/call/retro-slave-module/v1/chat/completions`
+с заголовками `X-Panel-Token: <PANEL_INTERNAL_TOKEN>` и
+`Authorization: Bearer <AI_API_KEY>`. `PANEL_URL` и `PANEL_INTERNAL_TOKEN`
+панель выдаёт модулю сама. При `AI_PROVIDER=retro` значение `AI_BASE_URL`
+не используется — запрос не уходит напрямую.
+
+Если шины или ретранслятора нет, модуль не падает: в лог и чат идёт
+понятная ошибка (панель не нашла модуль, у него нет `web: true`, он не
+отвечает, ключ не принят upstream). Чтобы вернуться к прямому провайдеру,
+задай `AI_PROVIDER=openai` (или `deepseek`/`openrouter`/`ollama`) и `AI_BASE_URL`.
+
 ### Команды
 
 Все команды работают и в Telegram, и в веб-чате:

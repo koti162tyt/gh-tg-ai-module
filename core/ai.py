@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 
+from .config import RETRO_PATH
 from .github import Issue
 from .http import HttpError, request_json
 
@@ -128,6 +129,9 @@ class AIClient:
         max_tokens: int = 400,
         timeout: float = 45.0,
         language: str = "ru",
+        panel_url: str = "",
+        panel_token: str = "",
+        retro_module: str = "retro-slave-module",
     ) -> None:
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
@@ -136,19 +140,23 @@ class AIClient:
         self.max_tokens = max_tokens
         self.timeout = timeout
         self.language = language
+        # Ретранслятор через шину панели: base_url пуст, запрос идёт на
+        # {panel_url}/link/call/{retro_module}/v1/chat/completions с
+        # заголовками X-Panel-Token и Authorization (ключ Token Harbor).
+        self.panel_url = (panel_url or "").rstrip("/")
+        self.panel_token = (panel_token or "").strip()
+        self.retro_module = (retro_module or "retro-slave-module").strip()
 
     # ---------- транспорт ----------
 
-    def _chat(self, messages: list[dict], tools: list[dict] | None = None) -> dict:
-        """Запрос к /chat/completions. Возвращает message первого choice.
+    def _retro_url(self) -> str:
+        """Адрес вызова ретранслятора через шину панели."""
+        return (
+            f"{self.panel_url}/link/call/{self.retro_module}"
+            f"{RETRO_PATH}"
+        )
 
-        message может содержать tool_calls — тогда текста нет, и это нормально:
-        модель просит вызвать инструмент. Разбор такого ответа — у вызывающего.
-        """
-        headers = {"Content-Type": "application/json"}
-        if self.api_key:
-            headers["Authorization"] = f"Bearer {self.api_key}"
-
+    def _request_payload(self, messages: list[dict], tools: list[dict] | None) -> dict:
         payload = {
             "model": self.model,
             "messages": messages,
@@ -158,11 +166,44 @@ class AIClient:
         }
         if tools:
             payload["tools"] = tools
+        return payload
+
+    def _chat(self, messages: list[dict], tools: list[dict] | None = None) -> dict:
+        """Запрос к /chat/completions. Возвращает message первого choice.
+
+        message может содержать tool_calls — тогда текста нет, и это нормально:
+        модель просит вызвать инструмент. Разбор такого ответа — у вызывающего.
+
+        Два режима:
+          * напрямую, если задан base_url (как раньше);
+          * через ретранслятор retro-slave-module, если base_url пуст и заданы
+            panel_url + panel_token (провайдер AI_PROVIDER=retro).
+        """
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+
+        payload = self._request_payload(messages, tools)
+
+        if self.base_url:
+            url = f"{self.base_url}/chat/completions"
+        elif self.panel_url and self.panel_token:
+            # Через шину панели: панель переправляет вызов соседу, заголовки
+            # Authorization (ключ Token Harbor) и X-Panel-Token идут насквозь.
+            url = self._retro_url()
+            headers["X-Panel-Token"] = self.panel_token
+            headers["X-Panel-Module"] = "gh-tg-ai-module"
+        else:
+            raise AIError(
+                "провайдер retro: не заданы PANEL_URL и PANEL_INTERNAL_TOKEN — "
+                "модуль должен работать под панелью Collibri; либо выбери "
+                "обычного провайдера (AI_PROVIDER=openai/deepseek/... и AI_BASE_URL)"
+            )
 
         try:
             data = request_json(
                 "POST",
-                f"{self.base_url}/chat/completions",
+                url,
                 headers=headers,
                 payload=payload,
                 timeout=self.timeout,
@@ -181,6 +222,10 @@ class AIClient:
                 from .http import RETRY_429_ATTEMPTS
 
                 hint = f"{hint} (попыток: {RETRY_429_ATTEMPTS})"
+            if not self.base_url:
+                # Через шину: отказы панели/ретранслятора понятнее назвать
+                # словами, а не оставлять «HTTP 502».
+                hint = self._explain_retro(hint, error)
             raise AIError(hint) from error
 
         # Ответ обязан быть объектом: OpenAI-совместимые прокси и заглушки
@@ -261,6 +306,32 @@ class AIClient:
         if error.status == 0:
             return f"провайдер недоступен: {error.body[:200]}"
         return f"провайдер ответил HTTP {error.status}: {error.body[:300]}"
+
+    def _explain_retro(self, hint: str, error: HttpError) -> str:
+        """Уточняет ошибку для режима «через ретранслятор».
+
+        Панель отвечает своими кодами (404 — нет модуля, 409 — у модуля нет
+        web, 502 — модуль не отвечает, 504 — не ответил вовремя), а
+        ретранслятор — HTML-страницей ошибки панели. Без этой подсказки
+        оператор видит «провайдер ответил HTTP 502» и не знает, что чинить.
+        """
+        status = error.status
+        if status == 404:
+            return (
+                f"ретранслятор: панель не нашла модуль {self.retro_module!r} "
+                "(проверь, что retro-slave-module объявлен в conf.yaml)"
+            )
+        if status == 409:
+            return (
+                f"ретранслятор: у модуля {self.retro_module!r} нет web: true "
+                "в module.yaml — панель не даёт ему порт"
+            )
+        if status in (502, 504):
+            return (
+                f"ретранслятор: модуль {self.retro_module!r} не отвечает "
+                f"(HTTP {status}) — запущен ли он в панели"
+            )
+        return hint
 
     # ---------- промпт ----------
 

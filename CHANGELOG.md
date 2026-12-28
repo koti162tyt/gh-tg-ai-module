@@ -8,6 +8,29 @@
 совпадать с ним, совпадение проверяет `smoke_local.py`. Тег ставится после
 зелёного CI, порядок подъёма версии — в `.docs/team/README.md`.
 
+## [0.6.0] — 2026-12-28
+
+### Добавлено
+
+- **Провайдер `AI_PROVIDER=retro`** — ответы модели через ретранслятор
+  `retro-slave-module` по шине панели Collibri: `POST
+  {PANEL_URL}/link/call/retro-slave-module/v1/chat/completions` с
+  `X-Panel-Token` и `Authorization: Bearer <AI_API_KEY>`. Ключ Token
+  Harbor — в `AI_API_KEY`, модель — в `AI_MODEL`, ключ модуля-соседа — в
+  `AI_RETRO_MODULE` (по умолчанию `retro-slave-module`). При `retro`
+  `AI_BASE_URL` не используется, запрос не уходит напрямую.
+- Понятные ошибки ретранслятора: 404 — модуль не объявлен в панели,
+  409 — у модуля нет `web: true`, 502/504 — не отвечает, 429 — перегруз
+  (15 попыток), без шины — просьба запустить под панелью.
+- Тест [40]: офлайн-заглушка панели и ретранслятора проверяет путь,
+  заголовки (`X-Panel-Token`, `Authorization`, `X-Panel-Module`), ответ
+  модели, коды ошибок и настройки `AI_PROVIDER=retro`.
+
+### Изменено
+
+- `AIClient` принимает `panel_url`, `panel_token`, `retro_module`;
+  `Settings` — `ai_panel_url`, `ai_panel_token`, `ai_retro_module`.
+
 ## [0.5.3] — 2026-12-27
 
 ### Изменено

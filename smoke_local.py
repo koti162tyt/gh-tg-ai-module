@@ -3612,6 +3612,125 @@ def test_error_traceback() -> None:
 
 
 # ============================================================
+# Провайдер retro: вызов модели через шину панели (раздел [40])
+# ============================================================
+
+def test_retro_provider() -> None:
+    """Провайдер retro-slave-module через /link/call: путь, заголовки, ошибки."""
+    from core.ai import AIClient, AIError
+    from core.config import Settings
+
+    print("\n[40] провайдер retro через шину панели")
+
+    # Заглушка панели + ретранслятора: один HTTP-сервер, который проверяет,
+    # что вызов пришёл на /link/call/retro-slave-module/v1/chat/completions
+    # с X-Panel-Token и Authorization, и отвечает OpenAI-совместимым JSON.
+    class RetroHandler(StubHandler):
+        seen: list[dict] = []
+        mode = "ok"   # ok | not_found | no_web | mod_down | cap
+
+        def do_POST(self) -> None:
+            self._drain()
+            RetroHandler.seen.append({
+                "path": self.path,
+                "headers": {k.lower(): v for k, v in self.headers.items()},
+            })
+            if RetroHandler.mode == "not_found":
+                return self._json({"error": "нет модуля 'retro-slave-module'"}, 404)
+            if RetroHandler.mode == "no_web":
+                return self._json({"error": "модуль не объявляет веб-интерфейс"}, 409)
+            if RetroHandler.mode == "mod_down":
+                return self._json({"error": "Модуль не отвечает"}, 502)
+            if RetroHandler.mode == "cap":
+                return self._json({"error": {"message": "capacity is exhausted"}}, 429)
+            return self._json({
+                "choices": [{
+                    "message": {"content": "ответ через ретранслятор"},
+                    "finish_reason": "stop",
+                }]
+            })
+
+    base = serve_stub(RetroHandler)
+    RetroHandler.seen = []
+
+    def call(mode: str, panel_url: str = base, panel_token: str = "panel-secret") -> tuple[str, str]:
+        RetroHandler.mode = mode
+        client = AIClient(
+            "th-key",            # ключ Token Harbor
+            "",                  # base_url пуст — режим через шину
+            "test-model",
+            panel_url=panel_url,
+            panel_token=panel_token,
+            retro_module="retro-slave-module",
+        )
+        try:
+            answer = client.complete([{"role": "user", "content": "привет"}])
+        except AIError as error:
+            return "", str(error)
+        return answer, ""
+
+    # 1. Успешный вызов: правильный путь, заголовки и ответ модели.
+    answer, error = call("ok")
+    check("retro: ответ модели получен", answer == "ответ через ретранслятор", answer or error)
+
+    seen = RetroHandler.seen[-1] if RetroHandler.seen else {}
+    check("retro: путь через шину панели",
+          seen.get("path") == "/link/call/retro-slave-module/v1/chat/completions",
+          str(seen.get("path")))
+    check("retro: X-Panel-Token передан", seen["headers"].get("x-panel-token") == "panel-secret",
+          str(seen.get("headers", {}).get("x-panel-token")))
+    check("retro: Authorization — ключ Token Harbor",
+          seen["headers"].get("authorization") == "Bearer th-key",
+          str(seen.get("headers", {}).get("authorization")))
+    check("retro: X-Panel-Module называет модуль",
+          seen["headers"].get("x-panel-module") == "gh-tg-ai-module",
+          str(seen.get("headers", {}).get("x-panel-module")))
+
+    # 2. Ошибки панели переводятся в понятный текст.
+    _, error = call("not_found")
+    check("retro: 404 — нет модуля в панели", "не нашла модуль" in error, error[:140])
+    _, error = call("no_web")
+    check("retro: 409 — у модуля нет web", "web: true" in error, error[:140])
+    _, error = call("mod_down")
+    check("retro: 502 — модуль не отвечает", "не отвечает" in error, error[:140])
+    _, error = call("cap")
+    check("retro: 429 — перегруз, попытки названы",
+          "перегружен" in error and "попыток: 15" in error, error[:160])
+
+    # 3. Без шины (нет PANEL_URL/PANEL_INTERNAL_TOKEN) — понятная ошибка.
+    _, error = call("ok", panel_url="", panel_token="")
+    check("retro: без шины — понятная ошибка", "PANEL_URL" in error, error[:160])
+
+    # 4. Настройки: AI_PROVIDER=retro обнуляет base_url и берёт ключ/модель.
+    saved = {k: os.environ.get(k) for k in (
+        "GITHUB_TOKEN", "GITHUB_REPOS", "AI_API_KEY", "GITHUB_DISCOVER",
+        "AI_PROVIDER", "AI_BASE_URL", "AI_MODEL", "PANEL_URL",
+        "PANEL_INTERNAL_TOKEN", "AI_RETRO_MODULE")}
+    os.environ.update({
+        "GITHUB_TOKEN": "ghp_x", "GITHUB_REPOS": "o/r", "AI_API_KEY": "th-key",
+        "GITHUB_DISCOVER": "false", "AI_PROVIDER": "retro",
+        "AI_BASE_URL": "https://api.numes.ai/api/v1", "AI_MODEL": "test-model",
+        "PANEL_URL": base, "PANEL_INTERNAL_TOKEN": "panel-secret",
+    })
+    os.environ.pop("AI_RETRO_MODULE", None)
+    try:
+        settings = Settings.from_env(Path(tempfile.mkdtemp(prefix="retro-")))
+        check("retro: base_url обнулён (запрос не напрямую)",
+              settings.ai_base_url == "", repr(settings.ai_base_url))
+        check("retro: ключ берётся из AI_API_KEY", settings.ai_key == "th-key")
+        check("retro: модель из AI_MODEL", settings.ai_model == "test-model")
+        check("retro: модуль по умолчанию",
+              settings.ai_retro_module == "retro-slave-module", settings.ai_retro_module)
+        check("retro: адрес шины из PANEL_URL", settings.ai_panel_url == base)
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+# ============================================================
 # Запуск
 # ============================================================
 
@@ -3676,6 +3795,7 @@ def main() -> int:
         test_logstore()
         test_429_retries()
         test_error_traceback()
+        test_retro_provider()
     finally:
         server.shutdown()
         server.server_close()
