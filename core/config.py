@@ -377,7 +377,7 @@ class Settings:
             ai_model=_text("AI_MODEL") or preset_model,
             ai_temperature=_float("AI_TEMPERATURE", 0.3, minimum=0.0, maximum=2.0),
             ai_max_tokens=_int("AI_MAX_TOKENS", 400, minimum=32, maximum=4000),
-            ai_timeout=_float("AI_TIMEOUT", 45.0, minimum=5.0, maximum=300.0),
+            ai_timeout=_float("AI_TIMEOUT", 120.0, minimum=5.0, maximum=300.0),
             ai_language=_text("AI_LANGUAGE") or "ru",
             ai_fail_open=_flag("AI_FAIL_OPEN", True),
             poll_seconds=_float("POLL_SECONDS", 60.0, minimum=10.0, maximum=3600.0),
